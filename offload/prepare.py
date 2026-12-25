@@ -29,6 +29,7 @@ export PIXI_CACHE_DIR="$PWD/cache/pixi" PIXI_HOME="$PWD/pixi/home" PIXI_NO_PROGR
 mkdir -p "$TMPDIR"
 pixi="$PWD/pixi/pixi"
 mkdir -p "env/$env"; cd "env/$env"
+[ ! -f ready.json ] || exit 0
 [ ! -d .pixi ] || chmod -R u+w .pixi
 printf %s "$toml" >pixi.toml; printf %s "$lock" >pixi.lock
 for try in 1 2 3; do   # packages that arrived stay in the cache

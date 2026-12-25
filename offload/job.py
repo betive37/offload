@@ -192,7 +192,9 @@ class Job:
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
         self.trees = []       # (local folder, [relative names], folder in the job)
         self.fetch = []       # (folder in the job, [relative names], local folder)
-        self.back = None      # folder in the job that stands for /; new files the command made there come back
+        self.back = None      # folder in the job that stands for /; files the command wrote there come back
+        self.unchanged = {}   # file sent (bytes, absolute) -> its state then; only while that holds may it be replaced
+        self.folders = []     # folders in the job to make
         self.sink = None      # where output goes instead of our stdout
         self.limit, self.keep, self.install = 3600, False, False
         self.omp = None       # the omp version it needs
@@ -201,6 +203,11 @@ class Job:
         self.homeward = None  # folder in the job whose files get local paths back before they are fetched
         self.before = None    # called with (server, seat, go) between the copy and the start; may complete `go`
         self.size = 0         # bytes to copy
+
+
+def state(path):
+    stat = os.lstat(path)
+    return stat.st_mtime_ns, stat.st_size
 
 
 def eligible(table, kind, arch=None, server=None):
@@ -232,7 +239,7 @@ def send(job, arch=None, server=None, tell=True):
         if tell:
             note(f"{channel.name}:{seat['dir']} {shlex.join(job.argv)[:200]}")
         go = dict(argv=job.argv, cwd=job.cwd, limit=job.limit, keep=job.keep,
-                  install=job.install, fetch=bool(job.fetch or job.back), homeward=job.homeward, back=job.back)
+                  install=job.install, fetch=bool(job.fetch or job.back), homeward=job.homeward, back=job.back, folders=job.folders)
         try:
             if request['size'] >= 200:
                 note(f"copying {request['size']} MB; if that is a build folder, ignore it in Git")
@@ -264,12 +271,15 @@ def send(job, arch=None, server=None, tell=True):
                 note(f'bringing results back failed (rsync {failed})')
                 code = code or 125
         if made is None:
-            note('it made more files than are brought back')
-        elif made:
-            # A file that exists here stays as it is.
-            args = ['--ignore-existing', '--no-implied-dirs', '--no-perms', '--', f"{target['ssh']}:{seat['dir']}/{job.back}/", './']
-            if failed := rsync(target, env, seat, args, [os.fsencode(p) for p in made], '/'):
-                note(f'bringing new files back failed (rsync {failed})')
+            raise Lost(f'what it wrote on {channel.name} could not be brought back')
+        made = [os.fsencode(p) for p in made]
+        kept = [p for p in made if os.path.lexists(b'/' + p) and job.unchanged.get(b'/' + p) != state(b'/' + p)]
+        for path in kept:
+            note(f'/{os.fsdecode(path)} changed here meanwhile or was not to be written; the version from {channel.name} was dropped')
+        if files := sorted(set(made) - set(kept)):
+            args = ['--no-implied-dirs', '--no-perms', '--', f"{target['ssh']}:{seat['dir']}/{job.back}/", './']
+            if failed := rsync(target, env, seat, args, files, '/'):
+                raise Lost(f'bringing back what it wrote failed (rsync {failed})')
         beat.send(channel, {})
         return code
     finally:

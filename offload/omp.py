@@ -15,7 +15,7 @@ import urllib.request
 
 from . import history, login, tree
 from .config import MEMORY, SSH, servers
-from .job import Job, Lost, Unavailable, note, send
+from .job import Job, Lost, Unavailable, note, send, state
 from .prepare import prepare_omp
 
 LOCAL = Path.home() / '.local/opt/omp-current/omp'
@@ -32,7 +32,9 @@ FILES, MEGABYTES = 5000, 200
 HERE = '\0job\0'   # stands for the job's folder until it is known
 
 NOTE = '''This run works on a copy on another machine. What the task calls {dev}/... is at {here}/fs{dev}/... here; paths in the
-task text are already changed, paths inside files are not. Put temporary files in $TMPDIR, not in /tmp.'''
+task text are already changed, paths inside files are not. Files that Git ignores were not copied; ask for one by its path
+if it matters. Services, timers, processes and logins of this machine are not those the task is about. Put temporary files in
+$TMPDIR, not in /tmp.'''
 
 
 class Stay(Exception):
@@ -76,25 +78,23 @@ def parse(argv):
 
 
 def named_paths(text):
-    """Existing files and folders that a text names, except what belongs to the system."""
+    """(what exists, what does not) of the files and folders a text names, except what belongs to the system."""
     home = str(Path.home())
-    found = set()
-    for word in re.findall(rf"""(?:{re.escape(home)}/|(?<![\w/.~-])~?/)[^\s'"`<>|;,()\[\]{{}}]+""", text):
+    found, missing = set(), set()
+    for word in re.findall(rf"""(?:{re.escape(home)}(?![\w-])|(?<![\w/.~-])~?/)[^\s'"`<>|;,()\[\]{{}}]*""", text):
         word = home + word[1:] if word[0] == '~' else word
         word = word.partition('*')[0].rpartition('/')[0] if '*' in word else word
         # Text runs on after a path without a space: a full stop, a line number, a Korean particle.
-        for end in (word, word.rstrip('.:!?'), re.sub(r':\d[\d:,-]*\D*$', '', word), re.sub(r'[^\x00-\x7f]+$', '', word).rstrip('.:')):
+        ends = [word, word.rstrip('.:!?'), re.sub(r':\d[\d:,-]*\D*$', '', word), re.sub(r'[^\x00-\x7f]+$', '', word).rstrip('.:')]
+        for end in filter(None, ends):
             if os.path.lexists(end):
                 path = Path(os.path.normpath(end))
-                if path.is_relative_to(home) or os.lstat(end).st_uid == os.getuid() and path.parts[1] not in ('proc', 'dev'):
+                if path.is_relative_to(home) or os.lstat(end).st_uid == os.getuid() and path.parts[1:2] not in (('proc',), ('dev',)):
                     found.add(path)
                 break
         else:
-            # A file still to be written: the folder it goes to has to be there.
-            folder = Path(os.path.normpath(word)).parent
-            if folder.is_dir() and any(folder != loose and folder.is_relative_to(loose) for loose in LOOSE):
-                found.add(folder)
-    return found
+            missing.add(Path(os.path.normpath(ends[-1] or word)))
+    return found, missing
 
 
 def foreign_link(path):
@@ -106,10 +106,14 @@ class Parcel:
 
     def __init__(self):
         self.files, self.repos, self.loose = set(), set(), set()
+        self.folders = set()   # named ones, made even when they are empty
+        self.before = {}       # loose file -> what tells whether it changed here meanwhile
 
     def add(self, path):
         if path.resolve() != path:
             raise Stay(f'{path} is a link')
+        if path.is_dir():
+            self.folders.add(path)
         home = next((loose for loose in LOOSE if path != loose and path.is_relative_to(loose)), None)
         root = tree.checkout(path)
         if root and root != Path.home():
@@ -123,6 +127,18 @@ class Parcel:
             whole = home / path.relative_to(home).parts[0]
             if whole not in self.loose and not self.folder(whole) and not (root or self.folder(path)):
                 raise Stay(f'{path} is too large to send')
+
+    def result(self, path):
+        """A named file that does not exist yet: what the run writes there has to come back."""
+        if path.parts[1:2] == ('tmp',):
+            raise Stay(f'{path} would not come back')
+        folder = next((p for p in path.parents if p.is_dir()), Path('/'))
+        root = tree.checkout(folder)
+        if root and root != Path.home():
+            if sp.run(['git', 'check-ignore', '-q', '--', path], cwd=root, env=tree.git_env()).returncode == 0:
+                raise Stay(f'Git ignores {path}')
+        elif any(folder != loose and folder.is_relative_to(loose) for loose in LOOSE):
+            self.add(folder)
 
     def repo(self, root):
         self.repos.add(root)
@@ -145,16 +161,21 @@ class Parcel:
             if len(names) > FILES or size > MEGABYTES << 20:
                 return False
         self.files |= names
+        self.before.update((n, state(n)) for n in names)
         self.loose.add(path)
         for root in repos - self.repos:
             self.repo(root)
         return True
 
     def has(self, path):
-        """Would someone who opens this path on the server find what is here?"""
+        """Would someone who opens or searches this path on the server find all that is here? In Git trees except what
+        Git ignores, which the run is told."""
         name = os.fsencode(path)
-        return (name in self.files or any(path == r / '.git' or path.is_relative_to(r / '.git') for r in self.repos)
-                or path.is_dir() and (any(f.startswith(name + b'/') for f in self.files) or not any(path.iterdir())))
+        if name in self.files or any(path.is_relative_to(r / '.git') for r in self.repos):
+            return True
+        # Only a folder that went as a whole counts; in others a search would quietly find less.
+        return path.is_dir() and (any(path.is_relative_to(p) for p in self.repos | self.loose) and any(f.startswith(name + b'/') for f in self.files)
+                                  or not any(path.iterdir()))
 
     def check(self):
         """No value from this machine's own secret files may be in what is sent."""
@@ -186,16 +207,16 @@ def secrets():
 
 def asked(call, cwd):
     """Files and folders of this machine that a tool call reaches for. Too many rather than too few."""
-    values = [str(v) for v in call.values()]
-    found = set().union(*map(named_paths, values))
+    values = [re.sub(r'\$HOME\b|\$\{HOME\}|(?<=\s)~(?=\s*(?:$|[;&|)\n]))', str(Path.home()), str(v)) for v in call.values()]
+    found = set().union(*(named_paths(v)[0] for v in values))
     text = re.sub(r"""(exclude[\w-]*[= ]|-path |!)['"]?[^\s'"]+""", ' ', ' '.join(values))
     words = {w for w in re.findall(r'[\w./@+-]+', text) if not w.startswith('/')}
     # A command may change folders first, so a relative name counts from every folder the call mentions.
     folders = {cwd, *(p for p in found if p.is_dir()), *(cwd / w for w in words if (cwd / w).is_dir())}
     for word in words:
         found |= {Path(p) for f in folders for p in [os.path.normpath(f / word)] if os.path.lexists(p)}
-    above = {Path.home(), DEV, *LOOSE, *Path.home().parents}
-    return {p for p in found if p not in above and p.parts[1] != 'tmp'}
+    found |= {p.resolve() for p in found if p.is_symlink()}
+    return {p for p in found if p.is_relative_to(Path.home()) or Path.home().is_relative_to(p) or p.parts[1] != 'tmp'}
 
 
 class Watched(io.BytesIO):
@@ -227,14 +248,18 @@ def plan(argv, stdin):
     texts = [*messages, stdin.decode(errors='surrogateescape'), options.get('--system-prompt', ''), options.get('--append-system-prompt', '')]
     if tools:
         parcel = Parcel()
-        for path in sorted({cwd, *(p for text in texts for p in named_paths(text))}):
+        named, missing = map(set.union, *(named_paths(text) for text in texts))
+        for path in sorted({cwd, *named}):
             parcel.add(path)
+        for path in sorted(missing):
+            parcel.result(path)
         parcel.check()
         job.trees = [(Path('/'), sorted(n[1:] for n in parcel.files), 'fs')]
         job.size = tree.size(Path('/'), job.trees[0][1])
         job.git = history.collect(parcel.repos, texts)
         job.cwd, job.paths = f'fs{cwd}', 'fs'
-        job.back = 'fs'
+        job.back, job.unchanged = 'fs', parcel.before
+        job.folders = [f'fs{path}' for path in sorted(parcel.folders)]
         job.sink = Watched(parcel, cwd)
 
         def move(text):
@@ -332,10 +357,10 @@ def main(argv):
             if 'is not installed' not in str(error) or not install(job.omp):
                 raise
             return run(job)
-    except (Stay, Unavailable, Lost, OSError, ValueError, sp.SubprocessError) as error:
+    except Exception as error:   # whatever is wrong with sending it, it can still run here
         # In JSON mode a lost run may have printed events. The run here prints its own after them, as when omp tries
         # again by itself; readers take the last answer.
-        note(f'runs here: {error}')
+        note(f'runs here: {error or repr(error)}')
     finally:
         if tunnel:
             tunnel.close()

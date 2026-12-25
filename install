@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the committed state: ~/.local/opt/offload/<commit>, the `current` link and ~/.local/bin/offload.
-# Go back with: ln -sfn <commit> ~/.local/opt/offload/current   (the last three stay)
+# Go back with: ln -sfn <commit> ~/.local/opt/offload/current; offload prepare <server>   (the last three stay)
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -z "$(git status --porcelain)" ] || { echo "commit first" >&2; exit 1; }

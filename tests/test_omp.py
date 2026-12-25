@@ -73,8 +73,8 @@ def home(tmp_path, monkeypatch):
     gateway.server_close()
 
 
-def omp(home, *args, stdin=b'', port=None):
-    code = f'import offload.login; offload.login.GATEWAY = {port or home.port}; from offload.cli import main; sys.exit(main())'
+def omp(home, *args, stdin=b'', port=None, begin=''):
+    code = f'import offload.login, offload.omp; {begin}offload.login.GATEWAY = {port or home.port}; from offload.cli import main; sys.exit(main())'
     child = home.start('omp', '--', *args, code=code, stdin=sp.PIPE)
     out, err = child.communicate(stdin, timeout=60)
     return child.returncode, out.decode(), err.decode()
@@ -153,8 +153,10 @@ CALL = "printf '\\0call %s\\n' '{call}'; sleep {then}"
 
 
 @pytest.mark.parametrize('command, sent', [
-    ('cat {task}/deep/beside.md', True), ('cd .. && cat project/code.py', True), ('cat .git/HEAD', True), ('cat gone.txt {home}/dev/gone', True),
+    ('cat {task}/deep/beside.md', True), ('cat ../project/code.py', True), ('cd .. && cat project/code.py', False), ('cat .git/HEAD', True), ('cat gone.txt {home}/dev/gone', True),
     ('grep -r x . --exclude-dir=out', True), ('echo x > /tmp/y', True),
+    ('ls {task}; ls ..', False), ('cd {home}/dev; grep -rn x --include=*.py .', False), ('ls {home}/dev/scratch', False),
+    ('cat $HOME/dev/elsewhere/y', False), ('cat "${{HOME}}/dev/elsewhere/y"', False), ('ls ~', False), ('cat {task}/side.md', False),
     ('cat .env', False), ('cat {home}/dev/scratch/other/x.md', False), ('cat ../elsewhere/y', False), ('cd {home}/dev/second; cat log/run.txt', False),
     ('ls {home}/dev/second && cat log/run.txt', False), ('cat {task}/link.md', False)])
 def test_a_run_that_asks_for_something_that_was_not_sent_moves_here_at_once(home, command, sent):
@@ -166,6 +168,7 @@ def test_a_run_that_asks_for_something_that_was_not_sent_moves_here_at_once(home
     sp.run('git init -q; git add .; git -c user.name=t -c user.email=t@t commit -qm a', shell=True, cwd=home.folder / 'dev/second', check=True)
     task, record = home.folder / 'dev/scratch/task', home.folder / 'sessions'
     (task / 'link.md').symlink_to(task / 'named.md')
+    (task / 'side.md').symlink_to('../other/x.md')
     home.does(CALL.format(call=json.dumps({'command': command.format(home=home.folder, task=task)}), then=0 if sent else 1000))
     code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'see {task}/named.md and {home.folder}/dev/second/.gitignore')
     if sent:
@@ -175,6 +178,17 @@ def test_a_run_that_asks_for_something_that_was_not_sent_moves_here_at_once(home
     assert list((home.root / 'j').iterdir()) == []
 
 
+@pytest.mark.parametrize('command, sent', [('ls {task}', False), ('grep -rn x {task}/', False), ('cat {task}/named.md', True), ('cat {task}/b1.md', False)])
+def test_a_folder_that_went_in_part_does_not_count_as_sent(home, command, sent):
+    commit(home)
+    task = home.folder / 'dev/scratch/task'
+    for name in ('named.md', 'b1.md', 'b2.md', 'b3.md'):
+        (task / name).write_text('x')
+    home.does(CALL.format(call=json.dumps({'command': command.format(task=task)}), then=0))
+    code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {task}/named.md', begin='offload.omp.FILES = 3; ')
+    assert (code, 'was not sent' in err) == ((4, False) if sent else (9, True))
+
+
 def test_a_run_whose_calls_are_not_reported_is_repeated_here(home):
     commit(home)
     (home.root / 'omp/1.2.3/omp').write_text('#!/bin/sh\necho answer\n')
@@ -182,19 +196,48 @@ def test_a_run_whose_calls_are_not_reported_is_repeated_here(home):
     assert code == 9 and 'were not reported' in err and 'answer' not in out
 
 
-def test_new_files_come_back_and_nothing_else_changes(home):
+def test_what_a_review_writes_comes_back_and_nothing_else_changes(home):
     commit(home)
     task = home.folder / 'dev/scratch/task'
-    (task / 'old.md').write_text('as it was')
+    for name in ('result.md', 'busy.md', 'unread.md'):
+        (task / name).write_text('round 1')
     task.chmod(0o711)
-    before = [(p, p.stat().st_mode) for p in (home.folder, home.folder / 'dev', home.folder / 'dev/scratch', task, home.repo)]
-    home.does(f'cd ../scratch; echo "$OLDPWD" >task/found.md; echo changed >task/old.md; mkdir -p new/deep; echo 1 >new/deep/a; echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"')
-    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'write to {task}/found.md')
-    assert (code, err) == (4, '')
-    assert (task / 'found.md').read_text() == f'{home.repo}\n' and (task / 'old.md').read_text() == 'as it was'
+    (home.folder / 'notes').mkdir()
+    folders = (home.folder, home.folder / 'dev', home.folder / 'dev/scratch', task, home.repo, home.folder / 'notes')
+    before = [p.stat().st_mode for p in folders]
+    home.does(f"""cd ../scratch; echo "$OLDPWD" >task/found.md; echo round 2 >task/result.md; echo round 2 >task/busy.md
+        echo edited >{task}/busy.md   # meanwhile, here
+        mkdir -p new/deep task/fx/.git ../../notes; echo 1 >new/deep/a; echo 1 >task/fx/x; echo 4 >../../notes/n.md
+        echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"; echo 3 >"$OLDPWD/code.py" """)
+    record = home.folder / 'sessions'
+    code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'write to {task}/found.md and {home.folder}/notes/n.md')
+    assert code == 4 and 'busy.md changed here meanwhile' in err and 'not a working Git tree' in err
+    texts = {p.name: p.read_text() for p in task.iterdir() if p.is_file()}
+    assert texts == {'found.md': f'{home.repo}\n', 'result.md': 'round 2\n', 'busy.md': 'edited\n', 'unread.md': 'round 1'}
     assert (home.folder / 'dev/scratch/new/deep/a').read_text() == '1\n' and (home.repo / 'b').read_text() == '2\n'
-    assert (home.repo / '.env').read_text() == 'KEY=secret'
-    assert [(p, p.stat().st_mode) for p, _ in before] == before
+    assert (home.folder / 'notes/n.md').read_text() == '4\n' and json.loads((record / 's.jsonl').read_text()) == {'cwd': str(home.repo)}
+    assert (home.repo / '.env').read_text() == 'KEY=secret' and (home.repo / 'code.py').read_text() == 'three\n'
+    assert [p.stat().st_mode for p in folders] == before
+
+
+def test_too_many_new_files_repeat_the_run_here(home):
+    commit(home)
+    home.does('mkdir ../scratch; cd ../scratch; for i in $(seq 5001); do : >f$i; done')
+    code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
+    assert code == 9 and 'could not be brought back' in err and not list((home.folder / 'dev/scratch').glob('f*'))
+
+
+@pytest.mark.parametrize('place', ['/tmp/no-such-folder/new.md', '{repo}/out/new.md'])
+def test_results_that_would_not_come_back_keep_the_run_here(home, place):
+    commit(home)
+    assert omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'write to {place.format(repo=home.repo)}')[0] == 9
+
+
+def test_an_empty_named_folder_exists_there(home):
+    commit(home)
+    (home.folder / 'dev/scratch/task/out').mkdir()
+    home.does('cd ../scratch/task/out && echo THERE')
+    assert 'THERE' in omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'write to {home.folder}/dev/scratch/task/out')[1]
 
 
 @pytest.mark.parametrize('broken', ['git init -q sub', 'mkdir sub; echo "gitdir: /nowhere/.git/worktrees/x" >sub/.git'])
@@ -276,4 +319,6 @@ def test_named_paths(tmp_path, monkeypatch):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).touch()
     text = f'{tmp_path}/a/b.md를, ({tmp_path}/a/한글.md) `~/c`. {tmp_path}/a/*.md {tmp_path}/a/b.md:12-14. {tmp_path}/none {tmp_path}/a/ {tmp_path}/loose/none {tmp_path}/loose/x/new.md /etc/hostname'
-    assert omp.named_paths(text) == {Path(os.path.join(tmp_path, n)) for n in ('a/b.md', 'a/한글.md', 'c', 'a', 'loose/x')}
+    found, missing = omp.named_paths(text)
+    assert missing == {tmp_path / 'none', tmp_path / 'loose/none', tmp_path / 'loose/x/new.md'}
+    assert found == {Path(os.path.join(tmp_path, n)) for n in ('a/b.md', 'a/한글.md', 'c', 'a')}

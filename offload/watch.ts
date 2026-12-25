@@ -8,7 +8,7 @@ export default function (pi: any) {
 	tell({});
 	pi.on("tool_call", (event: any) => {
 		tell(event.input);
-		if (/(?<![\w.\/-])\/tmp(?![\w.-])/.test(JSON.stringify(event.input)))
+		if (/(?<![\w.\/-])\/tmp(?![\w.-])/.test(Object.values(event.input).map(String).join("\n")))
 			return { block: true, reason: `Use ${process.env.TMPDIR} instead of /tmp on this machine. To search for that text, write it as /[t]mp.` };
 	});
 }

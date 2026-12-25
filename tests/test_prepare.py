@@ -9,14 +9,16 @@ from offload.config import env_name
 OLD, UNUSED = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
 
 
+PREPARE = '''from offload.prepare import ask, show; import shlex
+line = "cd work && exec {place}/.pixi/envs/default/bin/python3 -Iu -c " + shlex.quote(job.CODE)
+sys.exit(ask(config.servers()["one"], line, dict(do="ready", env={env!r}, checks={checks!r}, keep_old={keep_old}), show)[0])'''
+
+
 def prepare(world, root, checks, keep_old=False):
     """The last step of `offload prepare`, on the pretend server."""
     place = root / 'env' / env_name()
     (place / 'hook.json').write_text(json.dumps({'environment_variables': {}}))
-    code = 'from offload.prepare import ask, show; import shlex\n' \
-           'line = "cd work && exec ' + f'{place}/.pixi/envs/default/bin/python3' + ' -Iu -c " + shlex.quote(job.CODE)\n' \
-           f'sys.exit(ask(config.servers()["one"], line, dict(do="ready", env={env_name()!r}, checks={checks!r}, keep_old={keep_old}), show)[0])'
-    return world.python(code)
+    return world.python(PREPARE.format(place=place, env=env_name(), checks=checks, keep_old=keep_old))
 
 
 def test_unused_tool_sets_go_and_used_ones_stay(world):
@@ -35,6 +37,18 @@ def test_unused_tool_sets_go_and_used_ones_stay(world):
     child.communicate(timeout=20)
     assert prepare(world, root, {'x': 'true'})[0] == 0
     assert {p.name for p in (root / 'env').iterdir()} == {env_name(), 'notes'}
+
+
+def test_preparing_again_does_not_refuse_jobs_meanwhile(world):
+    root = world.server('one', {'run': 1})
+    fifo = world.fifo('go')
+    code = PREPARE.format(place=root / 'env' / env_name(), env=env_name(), checks={'x': f'read x <{fifo}'}, keep_old=True)
+    (root / 'env' / env_name() / 'hook.json').write_text(json.dumps({'environment_variables': {}}))
+    again = world.start(code=code)
+    with open(fifo, 'w') as go:   # opens once the check is running
+        assert world.run('run', '--', 'true')[0] == 0
+        go.write('\n')
+    assert again.wait(20) == 0
 
 
 def test_a_failed_check_leaves_the_server_unusable_and_removes_nothing(world):

@@ -388,7 +388,8 @@ def execute(job, req, go, lease):
     cwd = job / go['cwd']
     if not cwd.resolve().is_relative_to(job):
         raise ValueError('unsafe working directory')
-    cwd.mkdir(parents=True, exist_ok=True)
+    for folder in (cwd, *(job / f for f in go['folders'])):
+        folder.mkdir(parents=True, exist_ok=True)
     env = environment(job, req)
     env.update(go.get('env', {}))
     for name, text in go.get('files', {}).items():
@@ -425,7 +426,11 @@ def made(top, since, env):
     for folder, inner, files in os.walk(top):
         if '.git' in inner or '.git' in files:
             inner.clear()
-            files = git(folder, 'ls-files', '-z', '--others', '--exclude-standard', env=env).split('\0')[:-1]
+            try:
+                files = git(folder, 'ls-files', '-z', '--others', '--exclude-standard', env=env).split('\0')[:-1]
+            except subprocess.CalledProcessError:
+                note('not a working Git tree, nothing is brought back from it:', folder)
+                continue
         elif 'CACHEDIR.TAG' in files:
             inner.clear()
             continue
@@ -451,6 +456,21 @@ def homeward(job, paths):
                 path.write_bytes(data.replace(here, b'/'))
 
 
+def results(job, req, go):
+    """After the command: what it left to bring back. Trouble here does not change the command's exit code."""
+    if go.get('homeward'):
+        homeward(job, [p for p in (job / go['homeward']).rglob('*') if p.is_file() and not p.is_symlink()])
+    if not go.get('back'):
+        return {}
+    try:
+        new = made(job / go['back'], (job / 'start').stat().st_ctime_ns, req['env'])
+        homeward(job, new or [])
+        return {'made': new and [str(p.relative_to(job / go['back'])) for p in new]}
+    except OSError as error:
+        note(error)
+        return {'made': None}
+
+
 def job_main(req):
     lease = Lease()
     found = seat(req, lease)
@@ -468,12 +488,7 @@ def job_main(req):
         (job / 'start').touch()
         try:
             code = execute(job, req, go, lease)
-            if go.get('back'):
-                new = made(job / go['back'], (job / 'start').stat().st_ctime_ns, req['env'])
-                homeward(job, new or [])
-                end['made'] = new and [str(p.relative_to(job / go['back'])) for p in new]
-            if go.get('homeward'):
-                homeward(job, [p for p in (job / go['homeward']).rglob('*') if p.is_file() and not p.is_symlink()])
+            end = results(job, req, go)
         except TimeLimit:
             code = 124
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -518,10 +533,11 @@ def retire(kind, current):
 def ready_main(req):
     """After the install: run the checks as a job would run, and only then mark the tools usable."""
     place = ROOT / 'env' / req['env']
+    ready = (place / 'ready.json').is_file()   # then jobs are using it: only check it again
     env = {k: v for k, v in json.loads((place / 'hook.json').read_text())['environment_variables'].items() if not k.startswith('PIXI_')}
     env['PATH'] = f"{place}/.pixi/envs/default/bin:/usr/bin:/bin"
-    (place / 'env.json').write_text(json.dumps(env))
-    (place / 'ready.json').unlink(missing_ok=True)
+    if not ready:
+        (place / 'env.json').write_text(json.dumps(env))
     with state():
         job = Path(tempfile.mkdtemp(prefix='', dir=JOBS))
         held = hold(job / 'lock')
@@ -538,10 +554,9 @@ def ready_main(req):
         clean(job)
         held.close()
     if failed:
+        (place / 'ready.json').unlink(missing_ok=True)   # and the next prepare installs it again
         return 1
-    new = place / 'ready.new'
-    new.write_text(json.dumps(dict(checks=list(req['checks']))))
-    new.rename(place / 'ready.json')
+    (place / 'ready.json').touch()
     if not req['keep_old']:
         retire('env', req['env'])
     return 0
