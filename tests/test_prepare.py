@@ -1,0 +1,45 @@
+"""Which old tool sets are removed."""
+import json
+
+from conftest import until
+from test_job import started
+
+from offload.config import env_name
+
+OLD, UNUSED = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+
+
+def prepare(world, root, checks):
+    """The last step of `offload prepare`, on the pretend server."""
+    place = root / 'env' / env_name()
+    (place / 'hook.json').write_text(json.dumps({'environment_variables': {}}))
+    code = 'from offload.prepare import ask, show; import shlex\n' \
+           'line = "cd work && exec ' + f'{place}/.pixi/envs/default/bin/python3' + ' -Iu -c " + shlex.quote(job.CODE)\n' \
+           f'sys.exit(ask(config.servers()["one"], line, dict(do="ready", env={env_name()!r}, checks={checks!r}), show)[0])'
+    return world.python(code)
+
+
+def test_unused_tool_sets_go_and_used_ones_stay(world):
+    root = world.server('one', {'run': 2})
+    for name in (OLD, UNUSED):
+        world.tools(root, name)
+    (root / 'env/notes').mkdir()  # not ours to remove
+    child, _, job = started(world)
+    info = root / 'j' / job / 'job.json'
+    info.write_text(json.dumps({**json.loads(info.read_text()), 'env': OLD}))
+    assert prepare(world, root, {'x': 'true'})[0] == 0
+    assert {p.name for p in (root / 'env').iterdir()} == {env_name(), OLD, 'notes'}
+    child.terminate()
+    child.communicate(timeout=20)
+    assert prepare(world, root, {'x': 'true'})[0] == 0
+    assert {p.name for p in (root / 'env').iterdir()} == {env_name(), 'notes'}
+
+
+def test_a_failed_check_leaves_the_server_unusable_and_removes_nothing(world):
+    root = world.server('one', {'run': 1})
+    world.tools(root, OLD)
+    code, out, _ = prepare(world, root, {'good': 'true', 'bad': 'echo broken; false'})
+    assert code == 1 and b'FAIL bad      broken' in out
+    assert not (root / 'env' / env_name() / 'ready.json').exists() and (root / 'env' / OLD).is_dir()
+    assert 'not prepared' in world.run('run', '--', 'true')[2]
+    until(lambda: not list((root / 'j').iterdir()))

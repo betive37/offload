@@ -1,0 +1,265 @@
+"""One-shot model runs (`omp -p`). Decides from the arguments alone whether a run can happen on a server, and sends it.
+
+Logins never leave this machine: omp on the server sends its model requests back through an SSH tunnel to the gateway
+here (see login.py). A run that does not fit goes on exactly as before, on this machine.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import urllib.request
+
+from . import history, login, tree
+from .config import MEMORY, SSH, servers
+from .job import Job, Unavailable, note, send
+from .prepare import prepare_omp
+
+LOCAL = Path.home() / '.local/opt/omp-current/omp'
+WRAPPER = Path.home() / '.local/opt/omp-run/omp'
+DEV = Path.home() / 'dev'
+LOOSE = (DEV / 'scratch', DEV / 'reports')   # files outside Git that may be sent when a task names them
+PROVIDERS = ('anthropic/', 'openai-codex/')
+READING = {'read', 'grep', 'glob', 'find', 'bash'}
+VALUES = {'--mode', '--model', '--tools', '--thinking', '--system-prompt', '--append-system-prompt', '--session-dir', '--cwd', '--max-time'}
+WITHOUT = {'--no-tools', '--no-skills', '--no-context-files', '--no-extensions', '--no-lsp', '--no-rules'}
+SWITCHES = WITHOUT | {'-p', '--print', '--no-title', '--no-session'}
+FILES, MEGABYTES = 5000, 200
+HERE = '\0job\0'   # stands for the job's folder until it is known
+
+NOTE = '''This run works on a copy on another machine. What the task calls {dev}/... is at {here}/fs{dev}/... here; paths in the
+task text are already changed, paths inside files are not. Only the files the task names were copied. If one you need is
+missing, say so with its path in the first line of your answer.'''
+
+
+class Stay(Exception):
+    """This run belongs on this machine; the message says why."""
+
+
+def local_version():
+    return sp.check_output([LOCAL, '--version'], text=True).strip().removeprefix('omp/')
+
+
+def parse(argv):
+    """(options, messages); Stay for anything this file does not know."""
+    options, messages, rest = {}, [], list(argv)
+    while rest:
+        word = rest.pop(0)
+        name, equals, value = word.partition('=')
+        if name in VALUES:
+            if not equals and not rest:
+                raise Stay(f'{name} has no value')
+            if name in options:
+                raise Stay(f'{name} is given twice')
+            options[name] = value if equals else rest.pop(0)
+        elif word in SWITCHES:
+            options[word] = True
+        elif word.startswith(('-', '@')):
+            raise Stay(f'argument {word[:40]}')
+        else:
+            messages.append(word)
+    if not options.get('--model', '').startswith(PROVIDERS):
+        raise Stay('the model is not one the gateway serves')
+    if missing := sorted(WITHOUT - options.keys()):
+        raise Stay(f'without {missing[0]} it uses files of this machine')
+    if '--no-session' not in options and '--session-dir' not in options:
+        raise Stay('its session record belongs in the default folder')
+    for name in ('--system-prompt', '--append-system-prompt'):
+        if len(options.get(name, '')) < 4096 and os.path.exists(options.get(name, '')):
+            raise Stay(f'{name} names a file')
+    if not set(filter(None, options.get('--tools', '').split(','))) <= READING:
+        raise Stay('its tools can change files')
+    return options, messages
+
+
+def named_paths(text):
+    """Existing files and folders of this account that a text names."""
+    home = str(Path.home())
+    found = set()
+    for word in re.findall(rf"(?:{re.escape(home)}|(?<![\w/])~)/[^\s'\"`<>|;,()\[\]{{}}]+", text):
+        word = home + word[1:] if word[0] == '~' else word
+        word = word.partition('*')[0].rpartition('/')[0] if '*' in word else word
+        # Text runs on after a path without a space: a full stop, a line number, a Korean particle.
+        for end in (word, word.rstrip('.:!?'), re.sub(r':\d[\d:,-]*\D*$', '', word), re.sub(r'[^\x00-\x7f]+$', '', word).rstrip('.:')):
+            if os.path.lexists(end):
+                found.add(Path(end))
+                break
+    return found
+
+
+class Parcel:
+    """The files to send, each at its own absolute path under fs/, and the repositories whose history goes along."""
+
+    def __init__(self):
+        self.files, self.repos, self.bytes, self.loose = set(), set(), 0, 0
+
+    def add(self, path):
+        if path.resolve() != path:
+            raise Stay(f'{path} is a link')
+        root = tree.checkout(path)
+        if root and root != Path.home():
+            if sp.run(['git', 'check-ignore', '-q', '--', path], cwd=root, env=tree.git_env()).returncode == 0:
+                raise Stay(f'Git ignores {path}')
+            names = [os.fsencode(root) + b'/' + n for n in tree.manifest(root)]
+            inside = os.fsencode(path)
+            if path == root:
+                self.repos.add(root)
+            else:
+                names = [n for n in names if n == inside or n.startswith(inside + b'/')]
+            self.files.update(names)
+        elif any(path != loose and path.is_relative_to(loose) for loose in LOOSE):
+            for name in self.walk(path):
+                if name not in self.files:
+                    self.files.add(name)
+                    self.loose += 1
+                    self.bytes += os.lstat(name).st_size
+                if self.loose > FILES or self.bytes > MEGABYTES << 20:
+                    raise Stay(f'{path} is too large to send')
+        else:
+            raise Stay(f'{path} is not sent anywhere')
+
+    def walk(self, path):
+        if not path.is_dir():
+            yield os.fsencode(path)
+            return
+        for folder, folders, files in os.walk(path):
+            if '.git' in folders or '.git' in files:
+                folders.clear()
+                yield from (os.fsencode(folder) + b'/' + n for n in tree.manifest(Path(folder)))
+            else:
+                yield from (os.fsencode(os.path.join(folder, name)) for name in files)
+
+    def check(self):
+        """No value from this machine's own secret files may be in what is sent."""
+        words = secrets()
+        if not words or not self.files:
+            return
+        patterns = os.memfd_create('patterns')  # not in an argument list, not on disk
+        os.write(patterns, b'\n'.join(words) + b'\n')
+        names = b'\0'.join(sorted(self.files))
+        found = sp.run(['xargs', '-0', 'grep', '-lsF', '-f', f'/proc/{os.getpid()}/fd/{patterns}', '--'], input=names, stdout=sp.PIPE).stdout
+        os.close(patterns)
+        if found:
+            raise Stay(f'{os.fsdecode(found.splitlines()[0])} holds a secret')
+
+
+def secrets():
+    """Key and password values from this account's own settings. Only exact values are looked for."""
+    words = set()
+    for path in (*DEV.glob('*/.env'), *DEV.glob('*/*/.env'), *DEV.glob('*/*/*/.env'), Path.home() / '.omp19/agent/models.yml'):
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        for name, value in re.findall(r'^[\s#-]*(?:export )?(\w+)\s*[=:]\s*["\']?([^\s"\']{16,})', text, re.M):
+            if re.search('KEY|SECRET|TOKEN|PASS', name.upper()) or re.search('://[^/]*@', value):
+                words.add(value.encode())
+    return words
+
+
+def plan(argv, stdin):
+    """The job for these arguments, or Stay."""
+    options, messages = parse(argv)
+    tools = options.get('--tools')
+    job = Job('omp', 1536 if tools else MEMORY['omp'], f"omp {options['--model']}", [], 'fs')
+    job.omp, job.limit = local_version(), 3 * 3600
+    cwd = Path(options.pop('--cwd', '.')).absolute()
+    sessions = options.pop('--session-dir', None)
+    texts = [*messages, stdin.decode(errors='surrogateescape'), options.get('--system-prompt', ''), options.get('--append-system-prompt', '')]
+    if tools:
+        parcel = Parcel()
+        for path in sorted({Path(os.path.normpath(cwd)), *(p for text in texts for p in named_paths(text))}):
+            parcel.add(path)
+        parcel.check()
+        job.trees = [(Path('/'), sorted(n[1:] for n in parcel.files), 'fs')]
+        job.size = tree.size(Path('/'), job.trees[0][1])
+        job.git = history.collect(parcel.repos, texts)
+        job.cwd, job.paths = f'fs{os.path.normpath(cwd)}', 'fs'
+
+        def move(text):
+            return re.sub(rf'(?:{re.escape(str(DEV))}|(?<![\w/])~/dev)(?![\w.-])', lambda _: f'{HERE}/fs{DEV}', text)
+        messages = [move(m) for m in messages]
+        stdin = move(stdin.decode(errors='surrogateescape')).encode(errors='surrogateescape')
+        for name in ('--system-prompt', '--append-system-prompt'):
+            if name in options:
+                options[name] = move(options[name])
+        about = NOTE.format(dev=DEV, here=HERE)
+        options['--append-system-prompt'] = '\n\n'.join(filter(None, (options.get('--append-system-prompt'), about)))
+    if sessions:
+        options['--session-dir'] = f'{HERE}/out'
+        job.fetch, job.homeward = [('out', [b'.'], Path(sessions).absolute())], 'out'
+    job.stdin = stdin
+    job.argv = [f'{HERE}/../../omp/{job.omp}/omp', '-p']
+    for name, value in options.items():
+        if name not in ('-p', '--print'):
+            job.argv += [name] if value is True else [name, value]
+    job.argv += messages
+    return job
+
+
+class Tunnel:
+    """A port on the server's loopback that leads to the gateway here, for as long as this object is open."""
+
+    def __init__(self, address):
+        self.child = sp.Popen([*SSH, '-N', '-oExitOnForwardFailure=yes', '-R', f'0:127.0.0.1:{login.GATEWAY}', address],
+                              stdin=sp.DEVNULL, stderr=sp.PIPE, start_new_session=True)
+        for line in self.child.stderr:
+            if match := re.match(rb'Allocated port (\d+) for remote forward', line):
+                self.port = int(match[1])
+                return
+        raise ValueError(f'no way back from {address} (ssh exit {self.child.wait()})')
+
+    def close(self):
+        self.child.terminate()
+        self.child.wait()
+
+
+def gateway_answers():
+    try:
+        urllib.request.urlopen(f'http://127.0.0.1:{login.GATEWAY}/healthz', timeout=5).close()
+    except OSError:
+        raise Stay('the login gateway is not running') from None
+
+
+def install(version):
+    """After an omp update here, bring every server that runs models to it. One caller works, the others wait."""
+    with login.locked('omp-install'):
+        return [name for name, server in servers().items() if 'omp' in server['jobs'] and prepare_omp(name, version) == 0]
+
+
+def main(argv):
+    stdin = b'' if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
+    tunnel = None
+    try:
+        job = plan(argv, stdin)
+        gateway_answers()
+
+        def before(server, seat, go):
+            nonlocal tunnel
+            tunnel = Tunnel(server['ssh'])
+
+            def here(text):
+                return text.replace(HERE, seat['dir'])
+            go['argv'] = [here(a) for a in go['argv']]
+            go['stdin'] = login.encode(here(job.stdin.decode(errors='surrogateescape')).encode(errors='surrogateescape'))
+            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port)}
+            go['env'] = {'OFFLOAD_GATEWAY_TOKEN': login.token(), 'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
+        job.before = before
+        try:
+            return send(job, tell=False)
+        except Unavailable as error:
+            if 'is not installed' not in str(error) or not install(job.omp):
+                raise
+            return send(job, tell=False)
+    except (Stay, Unavailable) as error:
+        note(f'runs here: {error}')
+    finally:
+        if tunnel:
+            tunnel.close()
+    back = os.memfd_create('stdin')
+    os.write(back, stdin)
+    os.lseek(back, 0, os.SEEK_SET)
+    if not (sys.stdin and sys.stdin.isatty()):
+        os.dup2(back, 0)
+    os.environ['OFFLOAD_LOCAL'] = '1'
+    os.execv(WRAPPER, [str(WRAPPER), *argv])

@@ -1,0 +1,196 @@
+"""Real jobs on the pretend server. A job tells the test it has started through a FIFO, and holds that FIFO open in
+every process it leaves behind: end of file means that all of them are gone."""
+import os
+import signal
+import subprocess as sp
+
+import pytest
+
+from conftest import until
+
+HOLD = 'exec 5>{fifo}; echo $OFFLOAD_JOB >&5; setsid sleep 1000 & sleep 1000'
+
+
+def test_output_exit_code_and_what_is_copied(world):
+    root = world.server('one', {'run': 1})
+    script = 'pwd; cat new.txt; ls -A ..; printf "\\0a\\0offload:\\377"; echo $HOME; exit 7'
+    code, out, err = world.run('run', '--', 'bash', '-c', script, cwd=world.tree / 'sub')
+    assert code == 7, err
+    assert out.startswith(str(root / 'j').encode()) and b'/src/sub\nuntracked.gitignore\nsub\n\0a\0offload:\xff' in out
+    assert out.endswith(b'/home\n') and str(root).encode() in out.splitlines()[-1]
+    assert list((root / 'j').iterdir()) == [] and list((root / 'queue').iterdir()) == []
+
+
+@pytest.mark.parametrize('command, code', [('exit 0', 0), ('exit 125', 125), ('exit 255', 255), ('kill -9 $$', 137)])
+def test_exit_codes_are_the_commands_own(world, command, code):
+    world.server('one', {'run': 1})
+    got, _, err = world.run('run', '--', 'bash', '-c', command)
+    assert got == code and 'lost' not in err
+
+
+def test_unknown_command(world):
+    world.server('one', {'run': 1})
+    assert world.run('run', '--', 'no-such-program')[0] == 127
+
+
+def test_results_come_back(world):
+    world.server('one', {'run': 1})
+    command = 'mkdir -p out/deep; echo 1 >out/deep/a; echo 2 >b; echo 3 >c; exit 3'
+    code, _, err = world.run('run', '--get', 'out', '--get', 'b', '--', 'bash', '-c', command, cwd=world.tree / 'sub')
+    assert code == 3, err
+    assert (world.tree / 'sub/out/deep/a').read_text() == '1\n' and (world.tree / 'sub/b').read_text() == '2\n'
+    assert not (world.tree / 'sub/c').exists()
+
+
+def test_a_missing_result_is_an_error(world):
+    world.server('one', {'run': 1})
+    code, _, err = world.run('run', '--get', 'nothing', '--', 'true')
+    assert code == 125 and 'bringing results back failed' in err
+
+
+@pytest.mark.parametrize('path', ['/etc/x', '../x', ''])
+def test_results_stay_inside_the_folder(world, path):
+    assert world.run('run', '--get', path, '--', 'true')[0] == 2
+
+
+def started(world, *options, name='fifo', command=HOLD):
+    fifo = world.fifo(name)
+    child = world.start('run', *options, '--', 'bash', '-c', command.format(fifo=fifo))
+    pipe = open(fifo)
+    return child, pipe, pipe.readline().strip()
+
+
+@pytest.mark.parametrize('sign', [signal.SIGTERM, signal.SIGKILL])
+def test_a_sender_that_ends_takes_its_job_along(world, sign):
+    root = world.server('one', {'run': 1})
+    child, pipe, job = started(world)
+    assert (root / 'j' / job).is_dir()
+    child.send_signal(sign)
+    assert pipe.read() == ''
+    until(lambda: not (root / 'j' / job).exists())
+    child.communicate()
+
+
+def supervisor(root, job):
+    """The process that holds the job's lock."""
+    inode = os.stat(root / 'j' / job / 'lock').st_ino
+    for line in open('/proc/locks'):
+        fields = line.split()
+        if fields[1] == 'FLOCK' and fields[5].endswith(f':{inode}'):
+            return int(fields[4])
+
+
+def test_a_killed_supervisor_takes_its_job_along(world):
+    root = world.server('one', {'run': 1})
+    child, pipe, job = started(world)
+    os.kill(supervisor(root, job), signal.SIGKILL)
+    _, err = child.communicate(timeout=20)
+    assert child.returncode == 125 and b'result is unknown' in err
+    assert pipe.read() == '' and list((root / 'j').iterdir()) == []
+
+
+def test_what_a_lost_login_left_is_removed_by_the_next_job(world):
+    """Killed together with the shell that started it, as when the whole login session is killed."""
+    root = world.server('one', {'run': 1})
+    child, pipe, job = started(world)
+    line = [supervisor(root, job)]
+    while line[0] != child.pid:  # the supervisor, below setsid, the shell and the sender
+        line.insert(0, int(open(f'/proc/{line[0]}/stat').read().rsplit(')', 1)[1].split()[1]))
+    for pid in line:
+        os.kill(pid, signal.SIGKILL)
+    child.wait()
+    assert (root / 'j' / job).is_dir()
+    code, out, _ = world.run('run', '--', 'echo', 'next')
+    assert (code, out) == (0, b'next\n')
+    assert pipe.read() == '' and list((root / 'j').iterdir()) == []
+
+
+def test_a_silent_line_ends_the_job(world):
+    world.silent = 1
+    root = world.server('one', {'run': 1})
+    child, pipe, job = started(world)
+    child.send_signal(signal.SIGSTOP)
+    assert pipe.read() == ''
+    until(lambda: not (root / 'j' / job).exists())
+    child.send_signal(signal.SIGCONT)
+    _, err = child.communicate(timeout=20)
+    assert child.returncode == 125 and b'result is unknown' in err
+
+
+def test_jobs_queue_for_a_seat_and_leave_the_queue_when_cancelled(world):
+    root = world.server('one', {'run': 1})
+    first, pipe, _ = started(world)
+    second = world.start('run', '--', 'echo', 'second')
+    assert b'seats are taken' in second.stderr.readline()
+    third = world.start('run', '--', 'echo', 'third')
+    assert b'waiting' in third.stderr.readline()
+    third.terminate()
+    third.communicate(timeout=20)
+    assert third.returncode == 128 + signal.SIGTERM
+    first.terminate()
+    first.communicate(timeout=20)
+    out, _ = second.communicate(timeout=20)
+    assert (second.returncode, out) == (0, b'second\n')
+    assert list((root / 'queue').iterdir()) == []
+
+
+def test_waiting_jobs_start_in_order(world):
+    world.server('one', {'run': 1})
+    first, _, _ = started(world)
+    log = world.folder / 'log'
+    later = []
+    for n in range(3):
+        later.append(world.start('run', '--', 'bash', '-c', f'echo {n} >>{log}'))
+        assert b'waiting' in later[-1].stderr.readline()
+    first.terminate()
+    for child in (first, *later):
+        child.communicate(timeout=30)
+    assert log.read_text().split() == ['0', '1', '2']
+
+
+@pytest.mark.parametrize('first', [dict(ready=False), dict(down=True), dict(disk=10**9)])
+def test_the_next_server_takes_over(world, first):
+    one, two = world.server('one', {'run': 1}, **first), world.server('two', {'run': 1})
+    code, out, _ = world.run('run', '--', 'pwd')
+    assert code == 0 and out.startswith(str(two).encode())
+
+
+def test_a_full_first_server_does_not_keep_the_job_waiting(world):
+    world.server('one', {'run': 1})
+    two = world.server('two', {'run': 1})
+    first, _, _ = started(world, '--server', 'one')
+    code, out, _ = world.run('run', '--', 'pwd')
+    assert code == 0 and out.startswith(str(two).encode())
+    first.terminate()
+    first.communicate()
+
+
+@pytest.mark.parametrize('settings, why', [(dict(ready=False), 'not prepared'), (dict(down=True), 'ssh exit 255'),
+                                           (dict(disk=10**9), 'disk'), (dict(keep=10**9), 'memory')])
+def test_no_server_can_take_it(world, settings, why):
+    world.server('one', {'run': 1}, **settings)
+    code, out, err = world.run('run', '--', 'echo', 'x')
+    assert (code, out) == (125, b'') and 'nothing was run' in err and why in err
+
+
+def test_a_failed_copy_gives_the_seat_back(world):
+    root = world.server('one', {'run': 1})
+    rsync = next((root / 'env').glob('*/.pixi/envs/default/bin/rsync'))
+    rsync.unlink()
+    rsync.write_text('#!/bin/sh\nexit 11\n')
+    rsync.chmod(0o755)
+    code, _, err = world.run('run', '--', 'echo', 'x')
+    assert code == 125 and 'nothing was run' in err
+    assert list((root / 'j').iterdir()) == []
+
+
+def test_the_kernel_takes_the_job_first(world):
+    world.server('one', {'run': 1})
+    assert world.run('run', '--', 'cat', '/proc/self/oom_score_adj')[1] == b'1000\n'
+
+
+def test_keep(world):
+    root = world.server('one', {'run': 1})
+    assert world.run('run', '--keep', '--', 'touch', 'made')[0] == 0
+    kept, = (root / 'kept').iterdir()
+    assert (kept / 'src/made').exists() and list((root / 'j').iterdir()) == []
