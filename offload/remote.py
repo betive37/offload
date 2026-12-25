@@ -263,7 +263,7 @@ def clean(job):
 
 def git(repo, *args, **kwargs):
     tool = ROOT / 'env' / kwargs.pop('env') / '.pixi/envs/default/bin/git'
-    return subprocess.run([tool, *args], cwd=repo, check=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, **kwargs).stdout.decode()
+    return subprocess.run([tool, *args], cwd=repo, check=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, **kwargs).stdout.decode(errors='surrogateescape')
 
 
 def drop_refs(info, job):
@@ -392,10 +392,13 @@ def execute(job, req, go, lease):
         folder.mkdir(parents=True, exist_ok=True)
     env = environment(job, req)
     env.update(go.get('env', {}))
+    env['PATH'] = f"{job}/bin:{env['PATH']}"
     for name, text in go.get('files', {}).items():
         path = job / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
+        if name.startswith('bin/'):
+            path.chmod(0o700)
     for repo in go.get('git', ()):
         checkout(job, req['env'], repo)
     lease.deadline = time.monotonic() + go['limit']
@@ -427,7 +430,7 @@ def made(top, since, env):
         if '.git' in inner or '.git' in files:
             inner.clear()
             try:
-                files = git(folder, 'ls-files', '-z', '--others', '--exclude-standard', env=env).split('\0')[:-1]
+                files = git(folder, 'ls-files', '-z', '--others', '--modified', '--exclude-standard', env=env).split('\0')[:-1]
             except subprocess.CalledProcessError:
                 note('not a working Git tree, nothing is brought back from it:', folder)
                 continue
@@ -436,6 +439,8 @@ def made(top, since, env):
             continue
         for name in files:
             path = Path(folder, name)
+            if not os.path.lexists(path):
+                continue   # deleted, which `--modified` lists too
             stat = path.lstat()
             if stat.st_ctime_ns > since and path.is_file() and not path.is_symlink():
                 found.append(path)
@@ -465,6 +470,9 @@ def results(job, req, go):
     try:
         new = made(job / go['back'], (job / 'start').stat().st_ctime_ns, req['env'])
         homeward(job, new or [])
+        lost = sorted(p.name for p in (job / 'home').iterdir() if not p.name.startswith('.'))
+        if lost:
+            note('written to the home folder there and not brought back:', *lost[:20])
         return {'made': new and [str(p.relative_to(job / go['back'])) for p in new]}
     except OSError as error:
         note(error)

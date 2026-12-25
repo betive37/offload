@@ -8,7 +8,7 @@ import shutil
 import subprocess as sp
 import tempfile
 
-from . import tree
+from . import login, tree
 from .config import SSH
 
 
@@ -17,6 +17,14 @@ def git(root, *args, env=None):
     if done.returncode:
         raise ValueError(f'git {args[0]} failed in {root}: {done.stderr.strip()[-300:]}')
     return done.stdout.strip()
+
+
+sides = []   # temporary folders of this process
+
+
+def clean():
+    while sides:
+        sides.pop().cleanup()
 
 
 class Repo:
@@ -41,6 +49,7 @@ class Repo:
             self.refs[self.branch] = self.head
         # The index becomes a tree in a side folder, so this repository is not written to.
         self.side = tempfile.TemporaryDirectory(prefix='offload-git-')
+        sides.append(self.side)
         objects, index = Path(self.side.name, 'objects'), Path(self.side.name, 'index')
         objects.mkdir()
         shutil.copy(git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'index'), index)
@@ -57,8 +66,36 @@ class Repo:
                     refs=self.refs, index=self.index)
 
 
-def collect(roots, texts):
-    words = {part for text in texts for word in re.findall(r'[\w./-]+', text) for part in (word, *re.split(r'\.\.+', word))}
-    words = {w.strip('.') for w in words}
-    repos = [Repo(root, words) for root in sorted(roots)]
+    def check(self, words):
+        """No secret in any object that would be sent, however old. Commits that passed once are not read again."""
+        if not words:
+            return
+        digest = hashlib.sha256(b'\0'.join(sorted(words))).hexdigest()
+        with login.locked('history'):
+            record = login.STATE / f'history-{self.key}'
+            seen = record.read_text().split() if record.exists() else []
+            old = [c for c in seen[1:] if sp.run(['/usr/bin/git', 'cat-file', '-e', c], cwd=self.root, stderr=sp.DEVNULL).returncode == 0] if seen[:1] == [digest] else []
+            tips = sorted({*self.commits, self.index})
+            objects = git(self.root, 'rev-list', '--objects', '--no-object-names', *tips, '--not', *old, env=self.env)
+            patterns = os.memfd_create('patterns')
+            os.write(patterns, b'\n'.join(sorted(words)) + b'\n')
+            read = sp.Popen(['/usr/bin/git', 'cat-file', '--batch', '--buffer'], cwd=self.root, env={**tree.git_env(), **self.env}, stdin=sp.PIPE, stdout=sp.PIPE)
+            found = sp.Popen(['grep', '-qaF', '-f', f'/proc/{os.getpid()}/fd/{patterns}'], stdin=read.stdout)
+            read.stdout.close()
+            try:
+                read.communicate(objects.encode())
+            except BrokenPipeError:
+                pass   # grep found one and left
+            os.close(patterns)
+            if found.wait() != 1 or read.wait() != 0:
+                raise ValueError(f'the history of {self.root} holds a secret')
+            login.private(record, '\n'.join([digest, *sorted({*old, *self.commits})]))
+
+
+def collect(roots, texts, words=()):
+    named = {part for text in texts for word in re.findall(r'[\w./-]+', text) for part in (word, *re.split(r'\.\.+', word))}
+    named = {w.strip('.') for w in named}
+    repos = [Repo(root, named) for root in sorted(roots)]
+    for repo in repos:
+        repo.check(words)
     return dict(keys=[r.key for r in repos], push=lambda *where: [r.push(*where) for r in repos]) if repos else None

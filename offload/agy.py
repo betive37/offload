@@ -21,6 +21,12 @@ import threading
 HERE = Path(__file__).resolve().parent
 
 
+def newest():
+    """This package through the link that ./install moves: an agy run can outlast the version it started with."""
+    current = HERE.parent.parent / 'current'
+    return current if (current / 'bin/offload').exists() else HERE.parent
+
+
 def request(channel, args):
     with socket.socket(socket.AF_UNIX) as conn:
         conn.connect(str(channel))
@@ -61,9 +67,7 @@ def serve(conn, launcher, stop):
                 raise ValueError('invalid request')
             args = validate(json.loads(data))
             root, cwd = workspace(conn, launcher)
-            # Through the link that ./install moves: an agy run can outlast the version it started with.
-            current = HERE.parent.parent / 'current/bin/offload'
-            child = subprocess.Popen([current if current.exists() else HERE.parent / 'bin/offload', 'run', '--', *args], cwd=cwd,
+            child = subprocess.Popen([newest() / 'bin/offload', 'run', '--', *args], cwd=cwd,
                                      env=dict(os.environ, OFFLOAD_WORKSPACE=str(root)),
                                      stdin=subprocess.DEVNULL, stdout=fds[0], stderr=fds[1])
             try:
@@ -103,7 +107,7 @@ def folder(share):
 
 def main(argv):
     if Path(argv[0]).name != 'agy-run' or argv[1:2] not in (['task'], ['review']):
-        os.environ['PATH'] = f"{HERE.parent / 'shims'}:{os.environ['PATH']}"
+        os.environ['PATH'] = f"{newest() / 'shims'}:{os.environ['PATH']}"
         os.execvp(argv[0], argv)
     from .routing import SHIMS
     # agy's sandbox shows ~/.local/bin, but not links into other folders.

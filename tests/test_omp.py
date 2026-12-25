@@ -131,22 +131,79 @@ def test_other_runs_stay_here(home, args, why):
     assert (code, out) == (9, 'HERE 1 text\n') and why in err
 
 
-def test_reviews_of_what_is_not_sent_stay_here(home):
+def test_reviews_that_cannot_be_sent_stay_here(home):
     commit(home)
     scratch, dev = home.folder / 'dev/scratch/task', home.folder / 'dev'
-    (home.folder / '.ssh').mkdir()
     (home.folder / 'link').symlink_to(home.repo)
     (scratch / 'leak.txt').write_text('KEY is 0123456789abcdefghij!')
     (dev / 'other').mkdir()
-    (dev / 'other/.env').write_text('SOME_API_KEY="0123456789abcdefghij"\nMODEL=claude-opus-with-a-long-name\n')
-    (scratch / 'fine.txt').write_text('claude-opus-with-a-long-name')
-    for text, why in {f'{home.repo}/.env': 'Git ignores', '~/.ssh': 'not sent anywhere', f'{home.folder}/link를 본다': 'is a link',
-                      f'{scratch}/leak.txt:3': 'holds a secret', f'{dev}/other': 'not sent anywhere'}.items():
-        code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {text}')
+    (dev / 'other/.env').write_text('EMPTY_KEY=\nSOME_API_KEY="0123456789abcdefghij"\nMODEL=claude-opus-with-a-long-name\n')
+    (scratch / 'fine.txt').write_text('claude-opus-with-a-long-name SOME_API_KEY=')
+    for cwd, text, why in ((home.repo, f'{home.folder}/link를 본다', 'is a link'), (home.repo, f'{scratch}/leak.txt:3', 'holds a secret'), (dev / 'other', 'x', 'is not sent')):
+        code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(cwd), f'see {text}')
         assert code == 9 and why in err, (text, err)
     (scratch / 'leak.txt').unlink()
-    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {scratch}/fine.txt')
+    assert omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {scratch}/fine.txt')[::2] == (4, '')
+
+
+def test_a_secret_in_an_old_commit_keeps_the_repository_here(home):
+    commit(home)
+    (home.folder / 'dev/other').mkdir()
+    (home.folder / 'dev/other/.env').write_text('SOME_TOKEN=0123456789abcdefghij')
+    run = lambda: omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
+    assert run()[0] == 4
+    (home.repo / 'code.py').write_text('t = "0123456789abcdefghij"')
+    home.git('commit', '-qam', 'oops')
+    (home.repo / 'code.py').write_text('t = ""')
+    home.git('commit', '-qam', 'gone')
+    for _ in range(2):
+        code, _, err = run()
+        assert code == 9 and 'holds a secret' in err
+
+
+def test_named_places_that_are_not_sent_are_told_and_move_the_run_only_when_opened(home):
+    commit(home)
+    big = home.folder / 'dev/scratch/big'
+    for path in (home.folder / '.dori/state/x', home.folder / '.dori/briefs/a.md', home.folder / '.dori/briefs/b.md', big / '1', big / '2', big / 'part/3'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'text of {path.name}')
+    text = f'read ~/.dori/briefs/a.md and {big}/part, stay away from ~/.dori/state and {big} and {home.repo}/.env'
+    show = 'echo "TREE $(cd ../../..; find . -path "*/dori/*" -o -path "*.dori/*" -o -path "*scratch/big/*" | sort | tr "\\n" " ")"; for a; do [ "$p" = --append-system-prompt ] && echo "NOTE $a"; p=$a; done; '
+    def run(call):
+        home.does(show + CALL.format(call=json.dumps({'command': call}), then=0))
+        return omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), text, begin='offload.omp.FILES = 1; ')
+    code, out, err = run('cat ~/.dori/briefs/a.md')
     assert (code, err) == (4, '')
+    assert 'briefs/a.md' in out.split('TREE ')[1] and 'part/3' in out.split('TREE ')[1]
+    note = out.split('NOTE ')[1]
+    assert all(str(p) in note for p in (home.folder / '.dori/state', big, home.repo / '.env')) and 'briefs/b.md' not in out and 'big/1' not in out
+    for call in ('cat ~/.dori/state/x', f'ls {big}', 'cat .env', 'cat ~/.dori/briefs/b.md'):
+        assert run(call)[0] == 9, call
+
+
+@pytest.mark.parametrize('line', ['ssh host true', 'bash -c "scp a b:"', 'crontab -l 2>/dev/null'])
+def test_programs_that_only_work_here_move_the_run_here(home, line):
+    commit(home)
+    home.does(f'export OFFLOAD_TELL=/proc/$$/fd/1; {line}; echo NEVER')
+    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
+    assert code == 9 and 'works only here' in err and 'NEVER' not in out
+
+
+def test_offload_run_inside_a_review_runs_in_place(home):
+    commit(home)
+    home.does("offload run --mem 3 -- sh -c 'echo IN $(pwd) $1' x 'a b'; echo code $?")
+    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
+    assert (code, err) == (4, '') and f'IN {home.repo} a b\ncode 0\n' in out
+
+
+def test_no_temporary_folder_is_left(home, monkeypatch):
+    commit(home)
+    place = home.folder / 'tmp'
+    place.mkdir()
+    monkeypatch.setenv('TMPDIR', str(place))
+    for port in (home.port, 1):
+        omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x', port=port)
+        assert list(place.iterdir()) == []
 
 
 CALL = "printf '\\0call %s\\n' '{call}'; sleep {then}"
@@ -208,10 +265,11 @@ def test_what_a_review_writes_comes_back_and_nothing_else_changes(home):
     home.does(f"""cd ../scratch; echo "$OLDPWD" >task/found.md; echo round 2 >task/result.md; echo round 2 >task/busy.md
         echo edited >{task}/busy.md   # meanwhile, here
         mkdir -p new/deep task/fx/.git ../../notes; echo 1 >new/deep/a; echo 1 >task/fx/x; echo 4 >../../notes/n.md
-        echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"; echo 3 >"$OLDPWD/code.py" """)
+        echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"; echo 3 >"$OLDPWD/code.py"; echo 5 >~/lost.md; echo 6 >$'new/\\377.txt' """)
     record = home.folder / 'sessions'
     code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'write to {task}/found.md and {home.folder}/notes/n.md')
     assert code == 4 and 'busy.md changed here meanwhile' in err and 'not a working Git tree' in err
+    assert 'code.py changed here meanwhile' in err and 'not brought back: lost.md' in err
     texts = {p.name: p.read_text() for p in task.iterdir() if p.is_file()}
     assert texts == {'found.md': f'{home.repo}\n', 'result.md': 'round 2\n', 'busy.md': 'edited\n', 'unread.md': 'round 1'}
     assert (home.folder / 'dev/scratch/new/deep/a').read_text() == '1\n' and (home.repo / 'b').read_text() == '2\n'
@@ -253,7 +311,7 @@ def test_a_file_outside_the_home_folder_stays_here(home):
     commit(home)
     with tempfile.NamedTemporaryFile(dir='/tmp') as file:
         code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {file.name}')
-        assert code == 9 and 'not sent anywhere' in err
+        assert code == 9 and 'is not sent' in err
 
 
 def running(home):

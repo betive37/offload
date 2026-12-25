@@ -6,6 +6,7 @@ const tell = (value: unknown) => writeSync(1, `\0call ${JSON.stringify(value)}\n
 
 export default function (pi: any) {
 	tell({});
+	process.env.OFFLOAD_TELL = `/proc/${process.pid}/fd/1`;
 	pi.on("tool_call", (event: any) => {
 		tell(event.input);
 		if (/(?<![\w.\/-])\/tmp(?![\w.-])/.test(Object.values(event.input).map(String).join("\n")))

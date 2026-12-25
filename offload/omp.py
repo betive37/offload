@@ -21,6 +21,7 @@ from .prepare import prepare_omp
 LOCAL = Path.home() / '.local/opt/omp-current/omp'
 WRAPPER = Path.home() / '.local/opt/omp-run/omp'
 DEV = Path.home() / 'dev'
+BRIEFS = Path.home() / '.dori/briefs'         # the lead's orders to a work session; one file at a time
 WATCH = Path(__file__).with_name('watch.ts')
 LOOSE = (DEV / 'scratch', DEV / 'reports')   # files outside Git that may be sent when a task names them
 PROVIDERS = ('anthropic/', 'openai-codex/')
@@ -29,16 +30,27 @@ VALUES = {'--mode', '--model', '--tools', '--thinking', '--system-prompt', '--ap
 WITHOUT = {'--no-tools', '--no-skills', '--no-context-files', '--no-extensions', '--no-lsp', '--no-rules'}
 SWITCHES = WITHOUT | {'-p', '--print', '--no-title', '--no-session'}
 FILES, MEGABYTES = 5000, 200
+# These answer for this machine or use its logins. On the server their names lead to a script that reports the use.
+ONLY_HERE = ('ssh', 'scp', 'sftp', 'systemctl', 'journalctl', 'crontab', 'docker', 'gh')
+REPORT = '#!/bin/sh\nprintf "\\000needs %s\\n" "${0##*/}" >"$OFFLOAD_TELL"\nsleep 60\nexit 255\n'
+# `offload run [options] -- command`, when already on a server: run it in place.
+IN_PLACE = '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'
 HERE = '\0job\0'   # stands for the job's folder until it is known
 
 NOTE = '''This run works on a copy on another machine. What the task calls {dev}/... is at {here}/fs{dev}/... here; paths in the
 task text are already changed, paths inside files are not. Files that Git ignores were not copied; ask for one by its path
 if it matters. Services, timers, processes and logins of this machine are not those the task is about. Put temporary files in
-$TMPDIR, not in /tmp.'''
+$TMPDIR, not in /tmp.{withheld}'''
+WITHHELD = ''' These places the task names were not copied: {paths}. Do not work around that: if the review needs one, open
+it by its path.'''
 
 
 class Stay(Exception):
     """This run belongs on this machine; the message says why."""
+
+
+class Withheld(Exception):
+    """This path is not sent."""
 
 
 def local_version():
@@ -118,15 +130,17 @@ class Parcel:
         root = tree.checkout(path)
         if root and root != Path.home():
             if sp.run(['git', 'check-ignore', '-q', '--', path], cwd=root, env=tree.git_env()).returncode == 0:
-                raise Stay(f'Git ignores {path}')
+                raise Withheld
             self.repo(root)
+        elif path.parent == BRIEFS and path.is_file():
+            self.files.add(os.fsencode(path))
         elif not home:
-            raise Stay(f'{path} is not sent anywhere')
+            raise Withheld
         if home:
             # A review follows names it finds in the files around: send the whole folder of that piece of work.
             whole = home / path.relative_to(home).parts[0]
             if whole not in self.loose and not self.folder(whole) and not (root or self.folder(path)):
-                raise Stay(f'{path} is too large to send')
+                raise Withheld   # too large
 
     def result(self, path):
         """A named file that does not exist yet: what the run writes there has to come back."""
@@ -138,7 +152,10 @@ class Parcel:
             if sp.run(['git', 'check-ignore', '-q', '--', path], cwd=root, env=tree.git_env()).returncode == 0:
                 raise Stay(f'Git ignores {path}')
         elif any(folder != loose and folder.is_relative_to(loose) for loose in LOOSE):
-            self.add(folder)
+            try:
+                self.add(folder)
+            except Withheld:   # too large; what is new comes back all the same
+                self.folders.add(folder)
 
     def repo(self, root):
         self.repos.add(root)
@@ -199,7 +216,7 @@ def secrets():
             text = path.read_text()
         except OSError:
             continue
-        for name, value in re.findall(r'^[\s#-]*(?:export )?(\w+)\s*[=:]\s*["\']?([^\s"\']{16,})', text, re.M):
+        for name, value in re.findall(r'^[ \t#-]*(?:export )?(\w+)[ \t]*[=:][ \t]*["\']?([^\s"\']{16,})', text, re.M):
             if re.search('KEY|SECRET|TOKEN|PASS', name.upper()) or re.search('://[^/]*@', value):
                 words.add(value.encode())
     return words
@@ -229,6 +246,9 @@ class Watched(io.BytesIO):
     def write(self, data):
         *lines, self.rest = (self.rest + data).split(b'\n')
         for line in lines:
+            before, mark, program = line.partition(b'\0needs ')
+            if mark:
+                raise Stay(f'it runs {program.decode()}, which works only here')
             before, mark, call = line.partition(b'\0call ')
             self.answer += before if mark else line + b'\n'
             self.told |= bool(mark)
@@ -249,27 +269,37 @@ def plan(argv, stdin):
     if tools:
         parcel = Parcel()
         named, missing = map(set.union, *(named_paths(text) for text in texts))
+        withheld = []
         for path in sorted({cwd, *named}):
-            parcel.add(path)
+            try:
+                parcel.add(path)
+            except Withheld:
+                # Tasks name many places only to forbid them. If the run does reach for one, it moves here (Watched).
+                # Not so for /tmp, whose names mean something else there.
+                if path == cwd or path.parts[1:2] == ('tmp',):
+                    raise Stay(f'{path} is not sent') from None
+                withheld.append(str(path))
         for path in sorted(missing):
             parcel.result(path)
         parcel.check()
         job.trees = [(Path('/'), sorted(n[1:] for n in parcel.files), 'fs')]
         job.size = tree.size(Path('/'), job.trees[0][1])
-        job.git = history.collect(parcel.repos, texts)
+        job.git = history.collect(parcel.repos, texts, secrets())
         job.cwd, job.paths = f'fs{cwd}', 'fs'
         job.back, job.unchanged = 'fs', parcel.before
         job.folders = [f'fs{path}' for path in sorted(parcel.folders)]
         job.sink = Watched(parcel, cwd)
 
         def move(text):
-            return re.sub(rf'(?:{re.escape(str(DEV))}|(?<![\w/])~/dev)(?![\w.-])', lambda _: f'{HERE}/fs{DEV}', text)
+            for root, short in ((DEV, '~/dev'), (BRIEFS, '~/.dori/briefs')):
+                text = re.sub(rf'(?:{re.escape(str(root))}|(?<![\w/]){short})(?![\w.-])', lambda _: f'{HERE}/fs{root}', text)
+            return text
         messages = [move(m) for m in messages]
         stdin = move(stdin.decode(errors='surrogateescape')).encode(errors='surrogateescape')
         for name in ('--system-prompt', '--append-system-prompt'):
             if name in options:
                 options[name] = move(options[name])
-        about = NOTE.format(dev=DEV, here=HERE)
+        about = NOTE.format(dev=DEV, here=HERE, withheld=WITHHELD.format(paths=', '.join(withheld)) if withheld else '')
         options['--append-system-prompt'] = '\n\n'.join(filter(None, (options.get('--append-system-prompt'), about)))
         # `find` needs a judging model that the gateway does not serve; omp refuses to start when it is named.
         options['--tools'] = ','.join(t for t in tools.split(',') if t != 'find')
@@ -348,7 +378,8 @@ def main(argv):
                 return text.replace(HERE, seat['dir'])
             go['argv'] = [here(a) for a in go['argv']]
             go['stdin'] = login.encode(here(job.stdin.decode(errors='surrogateescape')).encode(errors='surrogateescape'))
-            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port), 'watch.ts': WATCH.read_text()}
+            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port), 'watch.ts': WATCH.read_text(),
+                           **{f'bin/{name}': REPORT for name in ONLY_HERE}, 'bin/offload': IN_PLACE}
             go['env'] = {'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
         job.before = before
         try:
@@ -364,6 +395,7 @@ def main(argv):
     finally:
         if tunnel:
             tunnel.close()
+        history.clean()   # nothing else would, after execv
     back = os.memfd_create('stdin')
     os.write(back, stdin)
     os.lseek(back, 0, os.SEEK_SET)
