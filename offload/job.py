@@ -1,4 +1,5 @@
 """Send one job: find a seat, copy the files, stream the output, bring results back."""
+import io
 import json
 import os
 from pathlib import Path
@@ -185,6 +186,11 @@ def rsync(server, env, seat, args, files, cwd, timeout=1200):
             child.wait()
 
 
+class Held(io.BytesIO):
+    """Output kept until the end of the run."""
+    enough = None   # why the run should end now
+
+
 class Job:
     """What to send, run and bring back. Paths on the server are relative to the job's folder there."""
 
@@ -195,7 +201,7 @@ class Job:
         self.back = None      # folder in the job that stands for /; files the command wrote there come back
         self.unchanged = {}   # file sent (bytes, absolute) -> its state then; only while that holds may it be replaced
         self.folders = []     # folders in the job to make
-        self.sink = None      # where output goes instead of our stdout
+        self.sink = None      # Held: where output goes instead of our stdout
         self.limit, self.keep, self.install = 3600, False, False
         self.omp = None       # the omp version it needs
         self.git = None       # history to push: see history.py
@@ -257,9 +263,13 @@ def send(job, arch=None, server=None, tell=True):
         old = f"{seat['dir']}/{job.paths}/".encode() if job.paths else b''
         output = Output(job.sink or sys.stdout.buffer, f'\0offload:{mark}:'.encode(), old, b'/')
         output.feed(channel.buffer)
+        stopped = False
         while data := channel.child.stdout.read1(65536):
             if output.feed(data):
                 break
+            if job.sink and job.sink.enough and not stopped:
+                stopped = True   # end the command, then bring back what there is as usual
+                beat.send(channel, {})
         else:
             output.put(output.buffer)
             raise Lost(f'the connection to {channel.name} was lost; the result is unknown')

@@ -359,6 +359,9 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
                 while child.poll() is None:
                     reap_adopted(child.pid)
                     lease.wait(SILENT, reader)
+                    if lease.inbox:   # the sender has seen enough
+                        lease.inbox.clear()
+                        return 143
             except TimeLimit:
                 note('time limit reached')
                 return 124
@@ -431,6 +434,10 @@ def made(top, since, env):
             inner.clear()
             try:
                 files = git(folder, 'ls-files', '-z', '--others', '--modified', '--exclude-standard', env=env).split('\0')[:-1]
+                ignored = git(folder, 'ls-files', '-z', '--others', '--ignored', '--directory', '--exclude-standard', env=env).split('\0')[:-1]
+                ignored = [n for n in ignored if Path(folder, n).lstat().st_ctime_ns > since]
+                if ignored:
+                    note('ignored by Git and not brought back from', folder + ':', *ignored[:20])
             except subprocess.CalledProcessError:
                 note('not a working Git tree, nothing is brought back from it:', folder)
                 continue

@@ -3,7 +3,6 @@
 Logins never leave this machine: omp on the server sends its model requests back through an SSH tunnel to the gateway
 here (see login.py). A run that does not fit goes on exactly as before, on this machine.
 """
-import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,7 @@ import urllib.request
 
 from . import history, login, tree
 from .config import MEMORY, SSH, servers
-from .job import Job, Lost, Unavailable, note, send, state
+from .job import Held, Job, Lost, Unavailable, note, send, state
 from .prepare import prepare_omp
 
 LOCAL = Path.home() / '.local/opt/omp-current/omp'
@@ -34,7 +33,20 @@ FILES, MEGABYTES = 5000, 200
 ONLY_HERE = ('ssh', 'scp', 'sftp', 'systemctl', 'journalctl', 'crontab', 'docker', 'gh')
 REPORT = '#!/bin/sh\necho "${0##*/}" >>"$OFFLOAD_NEEDS"\nsleep 60\nexit 255\n'
 # `offload run [options] -- command`, when already on a server: run it in place.
-IN_PLACE = '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'
+IN_PLACE = '''#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+[ $# -gt 1 ] || { echo 'This already runs on a server; only `offload run -- <command>` works here.' >&2; exit 125; }
+shift
+case $1 in
+  npm) [ -d node_modules ] || [ ! -f package-lock.json ] || npm ci --no-audit --no-fund >&2 || exit ;;
+  bun) [ -d node_modules ] || [ ! -f bun.lock ] || bun install --frozen-lockfile >&2 || exit ;;
+esac
+exec "$@"
+'''
+GO_ON = '''This run began on a copy on another machine and goes on here, on the original one, because {why}. Everything is under its
+own path now, with this machine's logins, services and programs. The last tool call was cut off or ran without what it needed:
+do it again and ignore its result. Files put in $TMPDIR before are gone. Then finish the task as if nothing had happened, and
+do not mention the move.'''
 HERE = '\0job\0'   # stands for the job's folder until it is known
 
 NOTE = '''This run works on a copy on another machine. What the task calls {dev}/... is at {here}/fs{dev}/... here; paths in the
@@ -47,6 +59,14 @@ it by its path.'''
 
 class Stay(Exception):
     """This run belongs on this machine; the message says why."""
+
+
+class Moved(Stay):
+    """The run got as far as it could on the server; `record` is its session, to be taken up here."""
+
+    def __init__(self, why, record):
+        super().__init__(why)
+        self.record = record
 
 
 class Withheld(Exception):
@@ -124,8 +144,6 @@ class Parcel:
     def add(self, path):
         if path.resolve() != path:
             raise Stay(f'{path} is a link')
-        if path.is_dir():
-            self.folders.add(path)
         home = next((loose for loose in LOOSE if path != loose and path.is_relative_to(loose)), None)
         root = tree.checkout(path)
         if root and root != Path.home():
@@ -141,6 +159,9 @@ class Parcel:
             whole = home / path.relative_to(home).parts[0]
             if whole not in self.loose and not self.folder(whole) and not (root or self.folder(path)):
                 raise Stay(f'{path} is too large to send')   # tasks that name one do open it
+
+        if path.is_dir():
+            self.folders.add(path)
 
     def result(self, path):
         """A named file that does not exist yet: what the run writes there has to come back."""
@@ -230,17 +251,22 @@ def asked(call, cwd):
     words = {w for w in re.findall(r'[\w./@+-]+', text) if not w.startswith('/')}
     # A command may change folders first, so a relative name counts from every folder the call mentions.
     folders = {cwd, *(p for p in found if p.is_dir()), *(cwd / w for w in words if (cwd / w).is_dir())}
+    missing = set().union(*(named_paths(v)[1] for v in values))
     for word in words:
-        found |= {Path(p) for f in folders for p in [os.path.normpath(f / word)] if os.path.lexists(p)}
+        for path in {Path(os.path.normpath(f / word)) for f in folders}:
+            (found if os.path.lexists(path) else missing).add(path)
+    # What a call is about to write belongs to the folder it goes to.
+    found |= {next(p for p in path.parents if p.is_dir()) for path in missing if path.is_relative_to(Path.home())}
     found |= {p.resolve() for p in found if p.is_symlink()}
     return {p for p in found if p.is_relative_to(Path.home()) or Path.home().is_relative_to(p) or p.parts[1] != 'tmp'}
 
 
-class Watched(io.BytesIO):
+class Watched(Held):
     """What a run with tools prints, held back until its end. Ends the run at the first call for something not sent."""
 
     def __init__(self, parcel, cwd):
         super().__init__()
+        self.place = None   # the job's folder there
         self.parcel, self.cwd, self.rest, self.answer, self.told = parcel, cwd, b'', b'', False
 
     def write(self, data):
@@ -248,13 +274,14 @@ class Watched(io.BytesIO):
         for line in lines:
             before, mark, program = line.partition(b'\0needs ')
             if mark:
-                raise Stay(f'it runs {program.decode()}, which works only here')
+                self.enough = self.enough or f'it runs {program.decode()}, which works only here'
+                continue
             before, mark, call = line.partition(b'\0call ')
             self.answer += before if mark else line + b'\n'
             self.told |= bool(mark)
-            for path in sorted(asked(json.loads(call), self.cwd)) if mark else ():
+            for path in sorted(asked(json.loads(call.replace(os.fsencode(f'{self.place}/'), b'/')), self.cwd)) if mark else ():
                 if not self.parcel.has(path):
-                    raise Stay(f'it asks for {path}, which was not sent')
+                    self.enough = self.enough or f'it asks for {path}, which was not sent'
 
 
 def plan(argv, stdin):
@@ -310,7 +337,7 @@ def plan(argv, stdin):
         options['--session-dir'] = f'{HERE}/out'
         job.fetch, job.homeward = [('out', [b'.'], Path(sessions).absolute())], 'out'
     if not tools and options.get('--mode', 'text') == 'text':
-        job.sink = io.BytesIO()   # nothing is printed until the end, so a lost run can start again
+        job.sink = Held()   # nothing is printed until the end, so a lost run can start again
     job.stdin = stdin
     job.argv = [f'{HERE}/../../omp/{job.omp}/omp', '-p']
     for name, value in options.items():
@@ -320,11 +347,25 @@ def plan(argv, stdin):
     return job
 
 
+def newest(folder):
+    return max(folder.glob('*.jsonl'), key=lambda p: p.stat().st_mtime, default=None)
+
+
+def take_up(argv, moved):
+    """Arguments that continue a session here instead of beginning it."""
+    options, _ = parse(argv)
+    options.pop('-p', options.pop('--print', None))
+    return ['-p', *(part for name, value in options.items() for part in ([name] if value is True else [name, value])),
+            '--resume', str(moved.record), GO_ON.format(why=moved)]
+
+
 def run(job):
     code = send(job, tell=False)
     if isinstance(job.sink, Watched):
         if not job.sink.told:
             raise Stay('its tool calls were not reported')
+        if job.sink.enough:
+            raise Moved(job.sink.enough, newest(job.fetch[0][2]) if job.fetch else None)
     if job.sink:
         sys.stdout.buffer.write(job.sink.answer + job.sink.rest if isinstance(job.sink, Watched) else job.sink.getvalue())
         sys.stdout.buffer.flush()
@@ -373,6 +414,8 @@ def main(argv):
         def before(server, seat, go):
             nonlocal tunnel
             tunnel = Tunnel(server['ssh'])
+            if isinstance(job.sink, Watched):
+                job.sink.place = seat['dir']
 
             def here(text):
                 return text.replace(HERE, seat['dir'])
@@ -392,6 +435,8 @@ def main(argv):
         # In JSON mode a lost run may have printed events. The run here prints its own after them, as when omp tries
         # again by itself; readers take the last answer.
         note(f'runs here: {error or repr(error)}')
+        if isinstance(error, Moved) and error.record:
+            argv, stdin = take_up(argv, error), b''
     finally:
         if tunnel:
             tunnel.close()

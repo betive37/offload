@@ -39,7 +39,7 @@ def home(tmp_path, monkeypatch):
     world.root = world.server('one', {'omp': 2})
     monkeypatch.setenv('HOME', str(tmp_path))
     for name, text in {'.local/opt/omp-current/omp': '#!/bin/sh\necho omp/1.2.3\n',
-                       '.local/opt/omp-run/omp': '#!/bin/sh\necho "HERE $OFFLOAD_LOCAL $(cat)"\nexit 9\n'}.items():
+                       '.local/opt/omp-run/omp': '#!/bin/sh\nprintf "%s\\n" "$@" >"$HOME/args"\necho "HERE $OFFLOAD_LOCAL $(cat)"\nexit 9\n'}.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True)
         path.write_text(text)
@@ -90,6 +90,7 @@ def test_a_run_without_tools_sends_only_its_text(home):
 
 
 def commit(home):
+    (home.repo / '.gitignore').write_text('.env\nout/\nmade/\n')
     (home.repo / 'code.py').write_text('one\n')
     home.git('add', '.')
     home.git('commit', '-qm', 'first')
@@ -193,9 +194,9 @@ def test_programs_that_only_work_here_move_the_run_here(home, line):
 
 def test_offload_run_inside_a_review_runs_in_place(home):
     commit(home)
-    home.does("offload run --mem 3 -- sh -c 'echo IN $(pwd) $1' x 'a b'; echo code $?")
+    home.does("offload run --mem 3 -- sh -c 'echo IN $(pwd) $1' x 'a b'; echo code $?; offload servers 2>/dev/null; echo code $?")
     code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
-    assert (code, err) == (4, '') and f'IN {home.repo} a b\ncode 0\n' in out
+    assert (code, err) == (4, '') and f'IN {home.repo} a b\ncode 0\ncode 125\n' in out
 
 
 def test_no_temporary_folder_is_left(home, monkeypatch):
@@ -212,10 +213,11 @@ CALL = "printf '\\0call %s\\n' '{call}'; sleep {then}"
 
 
 @pytest.mark.parametrize('command, sent', [
-    ('cat {task}/deep/beside.md', True), ('cat ../project/code.py', True), ('cd .. && cat project/code.py', False), ('cat .git/HEAD', True), ('cat gone.txt {home}/dev/gone', True),
+    ('cat {task}/deep/beside.md', True), ('cat ../project/code.py', True), ('cd .. && cat project/code.py', False), ('cat .git/HEAD', True), ('cat gone.txt', True), ('cat {home}/dev/gone', False),
     ('grep -r x . --exclude-dir=out', True), ('echo x > /tmp/y', True),
     ('ls {task}; ls ..', False), ('cd {home}/dev; grep -rn x --include=*.py .', False), ('ls {home}/dev/scratch', False),
     ('cat $HOME/dev/elsewhere/y', False), ('cat "${{HOME}}/dev/elsewhere/y"', False), ('ls ~', False), ('cat {task}/side.md', False),
+    ('echo x > out/new.md', False), ('echo x > {home}/result.md', False), ('echo x > ../project/fresh/new.md', True), ('grep -rn a/b/c .', True),
     ('cat .env', False), ('cat {home}/dev/scratch/other/x.md', False), ('cat ../elsewhere/y', False), ('cd {home}/dev/second; cat log/run.txt', False),
     ('ls {home}/dev/second && cat log/run.txt', False), ('cat {task}/link.md', False)])
 def test_a_run_that_asks_for_something_that_was_not_sent_moves_here_at_once(home, command, sent):
@@ -233,7 +235,11 @@ def test_a_run_that_asks_for_something_that_was_not_sent_moves_here_at_once(home
     if sent:
         assert (code, err) == (4, '') and '\0' not in out and (record / 's.jsonl').exists()
     else:
-        assert (code, out) == (9, 'HERE 1 \n') and 'was not sent' in err and not record.exists()
+        assert (code, out) == (9, 'HERE 1 \n') and 'was not sent' in err
+        # It goes on from its own record, with its own options and without its first message.
+        args = (home.folder / 'args').read_text()
+        assert args.startswith('\n'.join(REVIEW)) and f'--cwd\n{home.repo}\n--resume\n{record}/s.jsonl\nThis run began' in args and 'named.md' not in args
+        assert f'"cwd":"{home.repo}"' in (record / 's.jsonl').read_text()
     assert list((home.root / 'j').iterdir()) == []
 
 
@@ -246,6 +252,14 @@ def test_a_folder_that_went_in_part_does_not_count_as_sent(home, command, sent):
     home.does(CALL.format(call=json.dumps({'command': command.format(task=task)}), then=0))
     code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {task}/named.md', begin='offload.omp.FILES = 3; ')
     assert (code, 'was not sent' in err) == ((4, False) if sent else (9, True))
+
+
+def test_a_moved_run_without_a_record_begins_again_with_its_input(home):
+    commit(home)
+    home.does('echo new >../scratch/task/n.md; ' + CALL.format(call='{"command":"cat .env"}', then=1000))
+    code, out, _ = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {home.folder}/dev/scratch/task', stdin=b'text')
+    assert (code, out) == (9, 'HERE 1 text\n') and '--resume' not in (home.folder / 'args').read_text()
+    assert (home.folder / 'dev/scratch/task/n.md').read_text() == 'new\n'
 
 
 def test_a_run_whose_calls_are_not_reported_is_repeated_here(home):
@@ -267,11 +281,11 @@ def test_what_a_review_writes_comes_back_and_nothing_else_changes(home):
     home.does(f"""cd ../scratch; echo "$OLDPWD" >task/found.md; echo round 2 >task/result.md; echo round 2 >task/busy.md
         echo edited >{task}/busy.md   # meanwhile, here
         mkdir -p new/deep task/fx/.git ../../notes; echo 1 >new/deep/a; echo 1 >task/fx/x; echo 4 >../../notes/n.md
-        echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"; echo 3 >"$OLDPWD/code.py"; echo 5 >~/lost.md; echo 6 >$'new/\\377.txt' """)
+        echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"; echo 3 >"$OLDPWD/code.py"; echo 5 >~/lost.md; mkdir "$OLDPWD/made"; echo 5 >"$OLDPWD/made/x"; echo 6 >$'new/\\377.txt' """)
     record = home.folder / 'sessions'
     code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'write to {task}/found.md and {home.folder}/notes/n.md')
     assert code == 4 and 'busy.md changed here meanwhile' in err and 'not a working Git tree' in err
-    assert 'code.py changed here meanwhile' in err and 'not brought back: lost.md' in err
+    assert 'code.py changed here meanwhile' in err and 'not brought back: lost.md' in err and 'made/' in err
     texts = {p.name: p.read_text() for p in task.iterdir() if p.is_file()}
     assert texts == {'found.md': f'{home.repo}\n', 'result.md': 'round 2\n', 'busy.md': 'edited\n', 'unread.md': 'round 1'}
     assert (home.folder / 'dev/scratch/new/deep/a').read_text() == '1\n' and (home.repo / 'b').read_text() == '2\n'
