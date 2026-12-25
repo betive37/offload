@@ -28,7 +28,7 @@ When the sender ends, is killed or loses its connection, the server stops the jo
 
 `offload omp -- -p ...` runs a one-shot `omp` on a server when its arguments allow that, and here otherwise; it says why on stderr. The logins stay here: `offload gateway start` runs omp's own login gateway on this machine's loopback, and the server reaches it through the SSH connection of the running job, with a pass that only allows model requests.
 
-A run with reading tools takes along the Git trees and the `~/dev/scratch/<name>` or `~/dev/reports/<name>` folders its task names. It runs here instead when the task names anything else, when a file to be sent contains one of this account's own keys, or when the run turned out to ask for a file that was not sent.
+A run with reading tools takes along the Git trees and the `~/dev/scratch/<name>` or `~/dev/reports/<name>` folders its task names, and single files of `~/.dori/briefs`. Nothing Git ignores is sent, and nothing at all when a file or the history to be sent contains one of this account's own keys. The run reports every tool call before it happens: the first one that reaches for something that was not sent, or that starts a program that only works here (`ssh`, `systemctl`, ...), ends the run there and starts it again here. New and changed files come back, except into places that changed here meanwhile.
 
 ## Develop
 

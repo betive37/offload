@@ -86,9 +86,12 @@ class Repo:
                 read.communicate(objects.encode())
             except BrokenPipeError:
                 pass   # grep found one and left
+            result = found.wait()
             os.close(patterns)
-            if found.wait() != 1 or read.wait() != 0:
+            if result == 0:
                 raise ValueError(f'the history of {self.root} holds a secret')
+            if result != 1 or read.wait() != 0:
+                raise ValueError(f'the history of {self.root} could not be checked')
             login.private(record, '\n'.join([digest, *sorted({*old, *self.commits})]))
 
 

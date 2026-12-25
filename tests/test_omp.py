@@ -167,7 +167,7 @@ def test_named_places_that_are_not_sent_are_told_and_move_the_run_only_when_open
     for path in (home.folder / '.dori/state/x', home.folder / '.dori/briefs/a.md', home.folder / '.dori/briefs/b.md', big / '1', big / '2', big / 'part/3'):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f'text of {path.name}')
-    text = f'read ~/.dori/briefs/a.md and {big}/part, stay away from ~/.dori/state and {big} and {home.repo}/.env'
+    text = f'read ~/.dori/briefs/a.md and {big}/part, stay away from ~/.dori/state and {home.repo}/.env'
     show = 'echo "TREE $(cd ../../..; find . -path "*/dori/*" -o -path "*.dori/*" -o -path "*scratch/big/*" | sort | tr "\\n" " ")"; for a; do [ "$p" = --append-system-prompt ] && echo "NOTE $a"; p=$a; done; '
     def run(call):
         home.does(show + CALL.format(call=json.dumps({'command': call}), then=0))
@@ -176,15 +176,17 @@ def test_named_places_that_are_not_sent_are_told_and_move_the_run_only_when_open
     assert (code, err) == (4, '')
     assert 'briefs/a.md' in out.split('TREE ')[1] and 'part/3' in out.split('TREE ')[1]
     note = out.split('NOTE ')[1]
-    assert all(str(p) in note for p in (home.folder / '.dori/state', big, home.repo / '.env')) and 'briefs/b.md' not in out and 'big/1' not in out
+    assert all(str(p) in note for p in (home.folder / '.dori/state', home.repo / '.env')) and 'briefs/b.md' not in out and 'big/1' not in out
     for call in ('cat ~/.dori/state/x', f'ls {big}', 'cat .env', 'cat ~/.dori/briefs/b.md'):
         assert run(call)[0] == 9, call
+    text = f'read {big}'
+    assert 'too large' in run('true')[2]
 
 
 @pytest.mark.parametrize('line', ['ssh host true', 'bash -c "scp a b:"', 'crontab -l 2>/dev/null'])
 def test_programs_that_only_work_here_move_the_run_here(home, line):
     commit(home)
-    home.does(f'export OFFLOAD_TELL=/proc/$$/fd/1; {line}; echo NEVER')
+    home.does(f'{line} & until [ -s "$OFFLOAD_NEEDS" ]; do sleep .05; done; printf "\\000needs %s\\n" "$(cat "$OFFLOAD_NEEDS")"; wait; echo NEVER')
     code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
     assert code == 9 and 'works only here' in err and 'NEVER' not in out
 

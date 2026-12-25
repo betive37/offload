@@ -32,7 +32,7 @@ SWITCHES = WITHOUT | {'-p', '--print', '--no-title', '--no-session'}
 FILES, MEGABYTES = 5000, 200
 # These answer for this machine or use its logins. On the server their names lead to a script that reports the use.
 ONLY_HERE = ('ssh', 'scp', 'sftp', 'systemctl', 'journalctl', 'crontab', 'docker', 'gh')
-REPORT = '#!/bin/sh\nprintf "\\000needs %s\\n" "${0##*/}" >"$OFFLOAD_TELL"\nsleep 60\nexit 255\n'
+REPORT = '#!/bin/sh\necho "${0##*/}" >>"$OFFLOAD_NEEDS"\nsleep 60\nexit 255\n'
 # `offload run [options] -- command`, when already on a server: run it in place.
 IN_PLACE = '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'
 HERE = '\0job\0'   # stands for the job's folder until it is known
@@ -140,7 +140,7 @@ class Parcel:
             # A review follows names it finds in the files around: send the whole folder of that piece of work.
             whole = home / path.relative_to(home).parts[0]
             if whole not in self.loose and not self.folder(whole) and not (root or self.folder(path)):
-                raise Withheld   # too large
+                raise Stay(f'{path} is too large to send')   # tasks that name one do open it
 
     def result(self, path):
         """A named file that does not exist yet: what the run writes there has to come back."""
@@ -154,7 +154,7 @@ class Parcel:
         elif any(folder != loose and folder.is_relative_to(loose) for loose in LOOSE):
             try:
                 self.add(folder)
-            except Withheld:   # too large; what is new comes back all the same
+            except Stay:   # too large; what is new comes back all the same
                 self.folders.add(folder)
 
     def repo(self, root):
@@ -378,9 +378,9 @@ def main(argv):
                 return text.replace(HERE, seat['dir'])
             go['argv'] = [here(a) for a in go['argv']]
             go['stdin'] = login.encode(here(job.stdin.decode(errors='surrogateescape')).encode(errors='surrogateescape'))
-            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port), 'watch.ts': WATCH.read_text(),
+            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port), 'watch.ts': WATCH.read_text(), 'needs': '',
                            **{f'bin/{name}': REPORT for name in ONLY_HERE}, 'bin/offload': IN_PLACE}
-            go['env'] = {'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
+            go['env'] = {'OFFLOAD_NEEDS': f"{seat['dir']}/needs", 'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
         job.before = before
         try:
             return run(job)
