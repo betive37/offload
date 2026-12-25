@@ -25,7 +25,8 @@ if [ "$(pixi/pixi --version 2>/dev/null)" != "pixi $pixi" ]; then
   echo "$sha  pixi/new.tar.gz" | sha256sum -c - >/dev/null
   tar -xzf pixi/new.tar.gz -C pixi; rm pixi/new.tar.gz
 fi
-export PIXI_CACHE_DIR="$PWD/cache/pixi" PIXI_HOME="$PWD/pixi/home" PIXI_NO_PROGRESS=true
+export PIXI_CACHE_DIR="$PWD/cache/pixi" PIXI_HOME="$PWD/pixi/home" PIXI_NO_PROGRESS=true TMPDIR="$PWD/cache/tmp"
+mkdir -p "$TMPDIR"
 pixi="$PWD/pixi/pixi"
 mkdir -p "env/$env"; cd "env/$env"
 [ ! -d .pixi ] || chmod -R u+w .pixi
