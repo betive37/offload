@@ -16,11 +16,10 @@ from offload.config import env_name  # noqa: E402
 FAKE_SSH = '''#!/bin/bash
 # fake-ssh <options> <address> <command...>: the address names a login folder beside this file; "down" does not answer
 while [[ $1 == -* ]]; do
-  [[ $1 == -N ]] && tunnel=1
   [[ $1 == -R ]] && port=${2##*:} && shift
   shift
 done
-[ -z "$tunnel" ] || { echo "Allocated port $port for remote forward to 127.0.0.1:$port" >&2; exec sleep 1000; }
+[ -z "$port" ] || echo "Allocated port $port for remote forward to 127.0.0.1:$port" >&2
 [ "$1" != down ] || exit 255
 cd "$(dirname "$0")/$1" || exit 255
 shift

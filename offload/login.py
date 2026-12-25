@@ -54,7 +54,7 @@ def token():
 
 
 def models(providers, port):
-    return json.dumps({'providers': {p.rstrip('/'): dict(transport='pi-native', baseUrl=f'http://127.0.0.1:{port}', apiKey='OFFLOAD_GATEWAY_TOKEN')
+    return json.dumps({'providers': {p.rstrip('/'): dict(transport='pi-native', baseUrl=f'http://127.0.0.1:{port}', apiKey=token())
                                      for p in providers}})
 
 

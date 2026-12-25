@@ -1,5 +1,6 @@
 """Real jobs on the pretend server. A job tells the test it has started through a FIFO, and holds that FIFO open in
 every process it leaves behind: end of file means that all of them are gone."""
+import json
 import os
 import signal
 import subprocess as sp
@@ -7,6 +8,8 @@ import subprocess as sp
 import pytest
 
 from conftest import until
+
+from offload.config import env_name
 
 HOLD = 'exec 5>{fifo}; echo $OFFLOAD_JOB >&5; setsid sleep 1000 & sleep 1000'
 
@@ -171,6 +174,35 @@ def test_no_server_can_take_it(world, settings, why):
     world.server('one', {'run': 1}, **settings)
     code, out, err = world.run('run', '--', 'echo', 'x')
     assert (code, out) == (125, b'') and 'nothing was run' in err and why in err
+
+
+def test_files_that_come_back_are_readable_by_others(world, monkeypatch):
+    world.server('one', {'run': 1})
+    world.run('run', '--get', 'out', '--', 'bash', '-c', 'mkdir out; echo x >out/page.html')
+    assert [oct(p.stat().st_mode & 0o777) for p in (world.tree / 'out', world.tree / 'out/page.html')] == ['0o755', '0o644']
+
+
+def test_an_impossible_leftover_holds_nobody_up(world):
+    """A dead job whose folder cannot be removed neither keeps its seat nor traps the jobs after it."""
+    root = world.server('one', {'run': 1})
+    for name, git in (('dead0001', ['nokey']), ('dead0002', [])):
+        (root / 'j' / name).mkdir()
+        (root / 'j' / name / 'lock').touch()
+        (root / 'j' / name / 'job.json').write_text(json.dumps(dict(kind='run', mem=1, env=env_name(), omp=None, git=git, what='x')))
+    chmod = root / 'env' / env_name() / '.pixi/envs/default/bin/chmod'
+    chmod.write_text('#!/bin/sh\ncase "$*" in *dead0002*) exit 1;; esac\nexec /bin/chmod "$@"\n')
+    chmod.chmod(0o755)
+    world.path = f'{chmod.parent}:{os.environ["PATH"]}'
+    code, out, err = world.run('run', '--', 'echo', 'x', env={**os.environ, 'PATH': world.path})
+    assert (code, out) == (0, b'x\n') and 'could not remove' in err
+    assert [p.name for p in (root / 'j').iterdir()] == ['dead0002']
+
+
+def test_a_job_folder_that_vanishes_is_not_an_error(world):
+    root = world.server('one', {'run': 1})
+    (root / 'j/goinggone').mkdir()   # its owner has removed everything but the folder itself
+    assert world.run('run', '--', 'echo', 'x')[:2] == (0, b'x\n')
+    assert list((root / 'j').iterdir()) == []
 
 
 def test_a_failed_copy_gives_the_seat_back(world):

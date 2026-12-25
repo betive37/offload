@@ -6,7 +6,6 @@ import re
 import secrets
 import selectors
 import shlex
-import shutil
 import signal
 import subprocess as sp
 import sys
@@ -20,6 +19,10 @@ CODE = '\n'.join((HOME / 'offload' / name).read_text() for name in ('rules.py', 
 
 class Unavailable(Exception):
     """No server took the job; nothing was run."""
+
+
+class Lost(Exception):
+    """The connection ended before the result; whether the command finished is unknown."""
 
 
 def note(*text):
@@ -189,8 +192,7 @@ class Job:
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
         self.trees = []       # (local folder, [relative names], folder in the job)
         self.fetch = []       # (folder in the job, [relative names], local folder)
-        self.staging = Path('/')   # local folders that are relative start here
-        self.watch = []       # folders in the job; files the command made there come back too
+        self.back = None      # folder in the job that stands for /; new files the command made there come back
         self.sink = None      # where output goes instead of our stdout
         self.limit, self.keep, self.install = 3600, False, False
         self.omp = None       # the omp version it needs
@@ -199,18 +201,6 @@ class Job:
         self.homeward = None  # folder in the job whose files get local paths back before they are fetched
         self.before = None    # called with (server, seat, go) between the copy and the start; may complete `go`
         self.size = 0         # bytes to copy
-
-
-def lay(source, target):
-    """Move files to their places; one that exists there stays as it is."""
-    for path in sorted(source.rglob('*')) if source.is_dir() else []:
-        if path.is_symlink() or path.is_file():
-            place = target / path.relative_to(source)
-            if os.path.lexists(place):
-                note(f'{place} exists; the version from the server was dropped')
-            else:
-                place.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(path, place)
 
 
 def eligible(table, kind, arch=None, server=None):
@@ -242,7 +232,7 @@ def send(job, arch=None, server=None, tell=True):
         if tell:
             note(f"{channel.name}:{seat['dir']} {shlex.join(job.argv)[:200]}")
         go = dict(argv=job.argv, cwd=job.cwd, limit=job.limit, keep=job.keep,
-                  install=job.install, fetch=bool(job.fetch), homeward=job.homeward, watch=job.watch)
+                  install=job.install, fetch=bool(job.fetch or job.back), homeward=job.homeward, back=job.back)
         try:
             if request['size'] >= 200:
                 note(f"copying {request['size']} MB; if that is a build folder, ignore it in Git")
@@ -265,18 +255,21 @@ def send(job, arch=None, server=None, tell=True):
                 break
         else:
             output.put(output.buffer)
-            note(f'the connection to {channel.name} was lost; the result is unknown')
-            return 125
+            raise Lost(f'the connection to {channel.name} was lost; the result is unknown')
         end = json.loads(output.end)
         code, made = end['code'], end.get('made', [])
-        if made is None:
-            note(f'it made more files on {channel.name} than are brought back')
-        for folder, files, local in job.fetch + ([('.', list(map(os.fsencode, made)), '.')] if made else []):
-            local = job.staging / local
+        for folder, files, local in job.fetch:
             local.mkdir(parents=True, exist_ok=True)
-            if failed := rsync(target, env, seat, ['-r', '--', f"{target['ssh']}:{seat['dir']}/{folder}/", './'], files, local):
+            if failed := rsync(target, env, seat, ['-r', '--no-implied-dirs', '--', f"{target['ssh']}:{seat['dir']}/{folder}/", './'], files, local):
                 note(f'bringing results back failed (rsync {failed})')
                 code = code or 125
+        if made is None:
+            note('it made more files than are brought back')
+        elif made:
+            # A file that exists here stays as it is.
+            args = ['--ignore-existing', '--no-implied-dirs', '--no-perms', '--', f"{target['ssh']}:{seat['dir']}/{job.back}/", './']
+            if failed := rsync(target, env, seat, args, [os.fsencode(p) for p in made], '/'):
+                note(f'bringing new files back failed (rsync {failed})')
         beat.send(channel, {})
         return code
     finally:

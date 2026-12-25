@@ -7,7 +7,7 @@ import sys
 
 from . import tree
 from .config import MEMORY
-from .job import Job, Unavailable, note, send
+from .job import Job, Lost, Unavailable, note, send
 
 USAGE = """\
 offload run [options] -- <command>   run a command on a server, in a copy of this Git working tree
@@ -103,6 +103,6 @@ def main():
     except KeyError as error:
         note(f'no such server: {error}')
         return 125
-    except (OSError, ValueError, sp.SubprocessError) as error:
+    except (Lost, OSError, ValueError, sp.SubprocessError) as error:
         note(error)
         return 125

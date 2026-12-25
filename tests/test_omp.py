@@ -3,28 +3,32 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess as sp
+import tempfile
 import threading
 
 import pytest
 
-from conftest import World
+from conftest import World, until
+from test_job import supervisor
 
 READ = ['-p', '--model', 'anthropic/claude-x:high', '--no-tools', '--no-skills', '--no-context-files', '--no-extensions', '--no-lsp', '--no-rules']
 TALK = [*READ, '--no-session']
 REVIEW = [*READ, '--tools', 'read,grep,glob,find,bash']
 
-# Stands in for omp on the server: shows what a reviewing model would see there.
+# Stands in for omp on the server: shows what a reviewing model would see there, and reports its calls as watch.ts does.
 SERVER_OMP = r'''#!/bin/bash
-echo "args: ${@: -1}"
+last=${@: -1}
+echo "args: $last"
 echo "stdin: $(cat)"
-for a; do [ "$prev" = --session-dir ] && out=$a; prev=$a; done
+for a; do [ "$prev" = --session-dir ] && out=$a; [ "$prev" = --extension ] && watch=$a; prev=$a; done
+[ -z "$watch" ] || { [ -s "$watch" ] && printf '\0call {}\n'; }
 [ -z "$out" ] || { mkdir -p "$out"; echo "{\"cwd\":\"$PWD\"}" >"$out/s.jsonl"; }
-[[ ${@: -1} != *OPEN\ * ]] || printf '{"message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cat %s"}}]}}\n' "${@: -1}" >>"$out/s.jsonl"
-[[ ${@: -1} != *WRITE\ * ]] || { last=${@: -1}; cd "${last##*WRITE }"; echo "seen $OLDPWD" >found.md; echo changed >old.md; }
-cat ~/.omp/agent/models.yml; echo; echo "pass: $OFFLOAD_GATEWAY_TOKEN"
+cat ~/.omp/agent/models.yml; echo
 [ ! -d .git ] || { git status --porcelain; git log --format=%s; git diff; git diff --staged; }
-for word in ${@: -1}; do [[ $word != /* ]] || [ ! -f "$word" ] || { echo "file: $word"; cat "$word"; }; done
+for word in $last; do [[ $word != /* ]] || [ ! -f "$word" ] || { echo "file: $word"; cat "$word"; }; done
+EXTRA
 exit 4
 '''
 
@@ -42,8 +46,9 @@ def home(tmp_path, monkeypatch):
         path.chmod(0o755)
     omp = world.root / 'omp/1.2.3/omp'
     omp.parent.mkdir()
-    omp.write_text(SERVER_OMP)
-    omp.chmod(0o755)
+    omp.touch(0o755)
+    world.does = lambda line='': omp.write_text(SERVER_OMP.replace('EXTRA', line))
+    world.does()
     (omp.parent / 'ready').touch()
     (tmp_path / '.config/offload').mkdir(parents=True)
     (tmp_path / '.config/offload/pass').write_text('the-pass')
@@ -78,9 +83,9 @@ def omp(home, *args, stdin=b'', port=None):
 def test_a_run_without_tools_sends_only_its_text(home):
     code, out, err = omp(home, *TALK, 'a question about /home/x', stdin='긴 글'.encode())
     assert (code, err) == (4, '')
-    assert out.startswith('args: a question about /home/x\nstdin: 긴 글\n') and 'pass: the-pass' in out
+    assert out.startswith('args: a question about /home/x\nstdin: 긴 글\n')
     provider = json.loads(out.splitlines()[2])['providers']['anthropic']
-    assert provider == {'transport': 'pi-native', 'baseUrl': f'http://127.0.0.1:{home.port}', 'apiKey': 'OFFLOAD_GATEWAY_TOKEN'}
+    assert provider == {'transport': 'pi-native', 'baseUrl': f'http://127.0.0.1:{home.port}', 'apiKey': 'the-pass'}
     assert list((home.root / 'j').iterdir()) == []
 
 
@@ -144,33 +149,111 @@ def test_reviews_of_what_is_not_sent_stay_here(home):
     assert (code, err) == (4, '')
 
 
-@pytest.mark.parametrize('asked, there', [('dev/scratch/task/deep/beside.md', True), ('../project/code.py', True), ('.git/HEAD', True), ('.env', False),
-                                          ('dev/scratch/other/x.md', False), ('../elsewhere/y', False)])
-def test_a_run_that_asked_for_something_that_was_not_sent_is_repeated_here(home, asked, there):
+CALL = "printf '\\0call %s\\n' '{call}'; sleep {then}"
+
+
+@pytest.mark.parametrize('command, sent', [
+    ('cat {task}/deep/beside.md', True), ('cd .. && cat project/code.py', True), ('cat .git/HEAD', True), ('cat gone.txt {home}/dev/gone', True),
+    ('grep -r x . --exclude-dir=out', True), ('echo x > /tmp/y', True),
+    ('cat .env', False), ('cat {home}/dev/scratch/other/x.md', False), ('cat ../elsewhere/y', False), ('cd {home}/dev/second; cat log/run.txt', False),
+    ('ls {home}/dev/second && cat log/run.txt', False), ('cat {task}/link.md', False)])
+def test_a_run_that_asks_for_something_that_was_not_sent_moves_here_at_once(home, command, sent):
     commit(home)
-    for name in ('scratch/task/named.md', 'scratch/task/deep/beside.md', 'scratch/other/x.md', 'elsewhere/y'):
+    for name in ('scratch/task/named.md', 'scratch/task/deep/beside.md', 'scratch/other/x.md', 'elsewhere/y', 'second/log/run.txt', 'second/.gitignore', 'project/out/x'):
         path = home.folder / 'dev' / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-    record = home.folder / 'sessions'
-    asked = str(home.folder / asked) if asked.startswith('dev/') else asked
-    # The task names the folder "task"; the run then opens `asked` on its own.
-    omp_file = home.root / 'omp/1.2.3/omp'
-    omp_file.write_text(omp_file.read_text().replace('cat %s"', f'cat {asked} #%s"'))
-    code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'OPEN {home.folder}/dev/scratch/task/named.md')
-    if there:
-        assert (code, err) == (4, '') and (record / 's.jsonl').exists()
+        path.write_text('log/\n')
+    sp.run('git init -q; git add .; git -c user.name=t -c user.email=t@t commit -qm a', shell=True, cwd=home.folder / 'dev/second', check=True)
+    task, record = home.folder / 'dev/scratch/task', home.folder / 'sessions'
+    (task / 'link.md').symlink_to(task / 'named.md')
+    home.does(CALL.format(call=json.dumps({'command': command.format(home=home.folder, task=task)}), then=0 if sent else 1000))
+    code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'see {task}/named.md and {home.folder}/dev/second/.gitignore')
+    if sent:
+        assert (code, err) == (4, '') and '\0' not in out and (record / 's.jsonl').exists()
     else:
         assert (code, out) == (9, 'HERE 1 \n') and 'was not sent' in err and not record.exists()
+    assert list((home.root / 'j').iterdir()) == []
 
 
-def test_files_a_review_writes_come_back(home):
+def test_a_run_whose_calls_are_not_reported_is_repeated_here(home):
     commit(home)
-    place = home.folder / 'dev/scratch/task'
-    (place / 'old.md').write_text('as it was')
-    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'WRITE {place}')
-    assert code == 4 and 'old.md exists' in err
-    assert (place / 'found.md').read_text() == f'seen {home.repo}\n' and (place / 'old.md').read_text() == 'as it was'
+    (home.root / 'omp/1.2.3/omp').write_text('#!/bin/sh\necho answer\n')
+    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
+    assert code == 9 and 'were not reported' in err and 'answer' not in out
+
+
+def test_new_files_come_back_and_nothing_else_changes(home):
+    commit(home)
+    task = home.folder / 'dev/scratch/task'
+    (task / 'old.md').write_text('as it was')
+    task.chmod(0o711)
+    before = [(p, p.stat().st_mode) for p in (home.folder, home.folder / 'dev', home.folder / 'dev/scratch', task, home.repo)]
+    home.does(f'cd ../scratch; echo "$OLDPWD" >task/found.md; echo changed >task/old.md; mkdir -p new/deep; echo 1 >new/deep/a; echo 2 >"$OLDPWD/b"; echo 3 >"$OLDPWD/.env"')
+    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'write to {task}/found.md')
+    assert (code, err) == (4, '')
+    assert (task / 'found.md').read_text() == f'{home.repo}\n' and (task / 'old.md').read_text() == 'as it was'
+    assert (home.folder / 'dev/scratch/new/deep/a').read_text() == '1\n' and (home.repo / 'b').read_text() == '2\n'
+    assert (home.repo / '.env').read_text() == 'KEY=secret'
+    assert [(p, p.stat().st_mode) for p, _ in before] == before
+
+
+@pytest.mark.parametrize('broken', ['git init -q sub', 'mkdir sub; echo "gitdir: /nowhere/.git/worktrees/x" >sub/.git'])
+def test_broken_repositories_stay_here(home, broken):
+    commit(home)
+    task = home.folder / 'dev/scratch/task'
+    (task / 'note.md').touch()
+    sp.run(broken, shell=True, cwd=task, check=True)
+    assert omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {task}/note.md', stdin=b'text')[:2] == (9, 'HERE 1 text\n')
+
+
+def test_a_file_outside_the_home_folder_stays_here(home):
+    commit(home)
+    with tempfile.NamedTemporaryFile(dir='/tmp') as file:
+        code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {file.name}')
+        assert code == 9 and 'not sent anywhere' in err
+
+
+def running(home):
+    return until(lambda: [j for j in (home.root / 'j').iterdir() if (j / 'start').exists()])[0]
+
+
+def tunnels(home):
+    """Processes of the ssh stand-in that carry a tunnel."""
+    found = []
+    for proc in Path('/proc').iterdir():
+        try:
+            if proc.name.isdigit() and str(home.root.parent) == os.readlink(proc / 'cwd') and (proc / 'cmdline').read_bytes() == b'cat\0':
+                found.append(proc.name)
+        except OSError:
+            pass
+    return found
+
+
+def begin(home, *args):
+    code = f'import offload.login; offload.login.GATEWAY = {home.port}; from offload.cli import main; sys.exit(main())'
+    return home.start('omp', '--', *args, code=code, stdin=sp.PIPE, start_new_session=True)
+
+
+def test_nothing_is_left_when_the_caller_kills_it(home):
+    home.does('sleep 1000')
+    child = begin(home, *TALK, 'x')
+    child.stdin.close()
+    running(home)
+    assert until(lambda: tunnels(home))
+    os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+    until(lambda: not tunnels(home) and not list((home.root / 'j').iterdir()))
+
+
+@pytest.mark.parametrize('mode', ['text', 'json'])
+def test_a_lost_run_starts_again_here(home, mode):
+    home.does('sleep 1000')
+    child = begin(home, *TALK, '--mode', mode, 'x')
+    child.stdin.close()
+    os.kill(supervisor(home.root, running(home).name), signal.SIGKILL)
+    out, err = child.stdout.read(), child.stderr.read()
+    assert child.wait() == 9 and b'result is unknown' in err and out.endswith(b'HERE 1 \n')
+    assert (out == b'HERE 1 \n') == (mode == 'text')
 
 
 @pytest.mark.parametrize('settings', [dict(down=True), dict(ready=False)])
@@ -186,10 +269,11 @@ def test_without_the_gateway_it_runs_here(home):
 
 
 def test_named_paths(tmp_path, monkeypatch):
-    from offload.omp import named_paths
+    from offload import omp
     monkeypatch.setenv('HOME', str(tmp_path))
-    for name in ('a/b.md', 'a/한글.md', 'c'):
-        (tmp_path / name).parent.mkdir(exist_ok=True)
+    monkeypatch.setattr(omp, 'LOOSE', (tmp_path / 'loose',))
+    for name in ('a/b.md', 'a/한글.md', 'c', 'loose/x/y'):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).touch()
-    text = f'{tmp_path}/a/b.md를, ({tmp_path}/a/한글.md) `~/c`. {tmp_path}/a/*.md {tmp_path}/a/b.md:12-14. {tmp_path}/none {tmp_path}/a/'
-    assert named_paths(text) == {Path(os.path.join(tmp_path, n)) for n in ('a/b.md', 'a/한글.md', 'c', 'a')}
+    text = f'{tmp_path}/a/b.md를, ({tmp_path}/a/한글.md) `~/c`. {tmp_path}/a/*.md {tmp_path}/a/b.md:12-14. {tmp_path}/none {tmp_path}/a/ {tmp_path}/loose/none {tmp_path}/loose/x/new.md /etc/hostname'
+    assert omp.named_paths(text) == {Path(os.path.join(tmp_path, n)) for n in ('a/b.md', 'a/한글.md', 'c', 'a', 'loose/x')}

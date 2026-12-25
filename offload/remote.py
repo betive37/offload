@@ -86,9 +86,9 @@ def state():
         yield
 
 
-def hold(path):
+def hold(path, mode='a'):
     """Lock a job or ticket. None when its owner is alive: the kernel drops the lock with the owner."""
-    lock = path.open('a')
+    lock = path.open(mode)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return lock
@@ -96,19 +96,22 @@ def hold(path):
         lock.close()
 
 
-def jobs():
+def jobs(given_up=()):
     """Under state(). Jobs holding a seat, and (folder, lock) of those whose supervisor died."""
     running, dead = [], []
     for job in sorted(JOBS.iterdir()):
+        if job in given_up:
+            continue
         try:
-            info = json.loads((job / 'job.json').read_text())
-        except (OSError, ValueError):
-            info = None
-        lock = hold(job / 'lock')
+            lock = hold(job / 'lock', 'r+')
+        except FileNotFoundError:   # its owner is just removing it, or died doing so
+            with contextlib.suppress(OSError):
+                job.rmdir()
+            continue
         if lock:
             dead.append((job, lock))
-        if info:
-            running.append({**info, 'id': job.name})
+        with contextlib.suppress(OSError, ValueError):
+            running.append({**json.loads((job / 'job.json').read_text()), 'id': job.name})
     return running, dead
 
 
@@ -183,6 +186,7 @@ def missing(req):
 def seat(req, lease):
     """Queue until the job may start. Returns its folder and the held lock, or None when this server cannot take it."""
     ticket = lock = told = None
+    given_up = set()   # left by dead jobs and impossible to remove
     try:
         with state():
             last = max([int(p.name.partition('-')[0]) for p in QUEUE.iterdir()], default=0)
@@ -190,7 +194,7 @@ def seat(req, lease):
             lock = hold(ticket)
         while True:
             with state():
-                running, dead = jobs()
+                running, dead = jobs(given_up)
                 ahead = waiting(last + 1)
                 verdict, why = 'reject', missing(req)
                 if not why:
@@ -207,12 +211,14 @@ def seat(req, lease):
                     (job / 'job.json').write_text(json.dumps(keep))
                     return job, held
             for job, old in dead:
-                sweep(job)
+                sweep(job, lease.wait)
                 old.close()
+                given_up.add(job)
             if verdict == 'reject':
                 say(state='reject', why=why)
                 return None
             if dead:
+                lease.wait(0)
                 continue
             if why.partition(':')[0] != told:
                 told = why.partition(':')[0]
@@ -224,13 +230,13 @@ def seat(req, lease):
             lock.close()
 
 
-def sweep(job):
+def sweep(job, pause=time.sleep):
     """Finish the job of a supervisor that was killed or lost to a reboot. The caller holds its lock."""
     while pids := [pid for pid, name in marked() if name == job.name]:
         for pid in pids:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
-        time.sleep(.05)
+        pause(.05)
     clean(job)
 
 
@@ -263,6 +269,8 @@ def git(repo, *args, **kwargs):
 def drop_refs(info, job):
     for key in info['git']:
         repo = CACHE / 'git' / key
+        if not (repo / 'HEAD').is_file():
+            continue   # stopped before it was made
         for ref in git(repo, 'for-each-ref', '--format=%(refname)', f'refs/offload/{job.name}/', env=info['env']).split():
             git(repo, 'update-ref', '-d', ref, env=info['env'])
 
@@ -333,7 +341,7 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
     score.write_text('1000')
     try:
         child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
-                                 stdin=stdin or subprocess.DEVNULL, stdout=stdout)
+                                 stdin=stdin or subprocess.DEVNULL, stdout=stdout, umask=0o022)
     except FileNotFoundError as error:
         note(error.strerror + ':', error.filename)
         return 127
@@ -410,22 +418,25 @@ def execute(job, req, go, lease):
         return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin)
 
 
-def made(job, folders, since):
-    """Files below these folders written since then. None when they are too many to bring back. Skips caches that say so."""
+def made(top, since, env):
+    """Files below this folder that are new, by path. None when they are too many to bring back. In a Git tree what Git
+    ignores is left out, elsewhere caches that say they are."""
     found, size = [], 0
-    for top in folders:
-        for folder, inner, files in os.walk(job / top):
-            if 'CACHEDIR.TAG' in files or '.git' in inner or '.git' in files:
-                inner.clear()
-                continue
-            for name in files:
-                path = Path(folder, name)
-                stat = path.lstat()
-                if stat.st_ctime_ns > since and path.is_file():
-                    found.append(path)
-                    size += stat.st_size
-                    if len(found) > 5000 or size > 200 << 20:
-                        return None
+    for folder, inner, files in os.walk(top):
+        if '.git' in inner or '.git' in files:
+            inner.clear()
+            files = git(folder, 'ls-files', '-z', '--others', '--exclude-standard', env=env).split('\0')[:-1]
+        elif 'CACHEDIR.TAG' in files:
+            inner.clear()
+            continue
+        for name in files:
+            path = Path(folder, name)
+            stat = path.lstat()
+            if stat.st_ctime_ns > since and path.is_file() and not path.is_symlink():
+                found.append(path)
+                size += stat.st_size
+                if len(found) > 5000 or size > 200 << 20:
+                    return None
     return found
 
 
@@ -457,10 +468,10 @@ def job_main(req):
         (job / 'start').touch()
         try:
             code = execute(job, req, go, lease)
-            if go.get('watch'):
-                new = made(job, go['watch'], (job / 'start').stat().st_ctime_ns)
+            if go.get('back'):
+                new = made(job / go['back'], (job / 'start').stat().st_ctime_ns, req['env'])
                 homeward(job, new or [])
-                end['made'] = new and [str(p.relative_to(job)) for p in new]
+                end['made'] = new and [str(p.relative_to(job / go['back'])) for p in new]
             if go.get('homeward'):
                 homeward(job, [p for p in (job / go['homeward']).rglob('*') if p.is_file() and not p.is_symlink()])
         except TimeLimit:

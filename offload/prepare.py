@@ -43,7 +43,7 @@ CHECKS = {
               "assert str(zoneinfo.ZoneInfo('Asia/Seoul')) == 'Asia/Seoul'\"; python --version",
     'node': """node -e 'require("fs").writeFileSync("n", "ok")'; npm --version >/dev/null; node --version""",
     'bun': "echo 'console.log(6 * 7)' >a.ts; [ $(bun a.ts) = 42 ]; bun --version",
-    'c': "echo 'int main(){return 0;}' >a.c; cc a.c -o a; ./a; cc --version | head -1",
+    'c': "cmake --version >/dev/null; make --version >/dev/null; echo 'int main(){return 0;}' >a.c; cc a.c -o a; ./a; cc --version | head -1",
     'rust': "echo 'fn main(){println!(\"ok\");}' >b.rs; rustc b.rs; [ $(./b) = ok ]; cargo clippy --version >/dev/null; rustfmt --version >/dev/null; cargo --version",
     'git': 'git init -q g; cd g; git commit -q --allow-empty -m x; git --version',
     'sqlite': "[ $(sqlite3 :memory: 'select 6*7') = 42 ]; sqlite3 --version | cut -c1-6",

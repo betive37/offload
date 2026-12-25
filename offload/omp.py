@@ -11,17 +11,17 @@ import re
 import shutil
 import subprocess as sp
 import sys
-import tempfile
 import urllib.request
 
 from . import history, login, tree
 from .config import MEMORY, SSH, servers
-from .job import Job, Unavailable, lay, note, send
+from .job import Job, Lost, Unavailable, note, send
 from .prepare import prepare_omp
 
 LOCAL = Path.home() / '.local/opt/omp-current/omp'
 WRAPPER = Path.home() / '.local/opt/omp-run/omp'
 DEV = Path.home() / 'dev'
+WATCH = Path(__file__).with_name('watch.ts')
 LOOSE = (DEV / 'scratch', DEV / 'reports')   # files outside Git that may be sent when a task names them
 PROVIDERS = ('anthropic/', 'openai-codex/')
 READING = {'read', 'grep', 'glob', 'find', 'bash'}
@@ -32,8 +32,7 @@ FILES, MEGABYTES = 5000, 200
 HERE = '\0job\0'   # stands for the job's folder until it is known
 
 NOTE = '''This run works on a copy on another machine. What the task calls {dev}/... is at {here}/fs{dev}/... here; paths in the
-task text are already changed, paths inside files are not. Only the files the task names were copied. If one you need is
-missing, say so with its path in the first line of your answer.'''
+task text are already changed, paths inside files are not. Put temporary files in $TMPDIR, not in /tmp.'''
 
 
 class Stay(Exception):
@@ -77,18 +76,29 @@ def parse(argv):
 
 
 def named_paths(text):
-    """Existing files and folders of this account that a text names."""
+    """Existing files and folders that a text names, except what belongs to the system."""
     home = str(Path.home())
     found = set()
-    for word in re.findall(rf"(?:{re.escape(home)}|(?<![\w/])~)/[^\s'\"`<>|;,()\[\]{{}}]+", text):
+    for word in re.findall(rf"""(?:{re.escape(home)}/|(?<![\w/.~-])~?/)[^\s'"`<>|;,()\[\]{{}}]+""", text):
         word = home + word[1:] if word[0] == '~' else word
         word = word.partition('*')[0].rpartition('/')[0] if '*' in word else word
         # Text runs on after a path without a space: a full stop, a line number, a Korean particle.
         for end in (word, word.rstrip('.:!?'), re.sub(r':\d[\d:,-]*\D*$', '', word), re.sub(r'[^\x00-\x7f]+$', '', word).rstrip('.:')):
             if os.path.lexists(end):
-                found.add(Path(end))
+                path = Path(os.path.normpath(end))
+                if path.is_relative_to(home) or os.lstat(end).st_uid == os.getuid() and path.parts[1] not in ('proc', 'dev'):
+                    found.add(path)
                 break
+        else:
+            # A file still to be written: the folder it goes to has to be there.
+            folder = Path(os.path.normpath(word)).parent
+            if folder.is_dir() and any(folder != loose and folder.is_relative_to(loose) for loose in LOOSE):
+                found.add(folder)
     return found
+
+
+def foreign_link(path):
+    return os.path.islink(path) and os.path.isabs(os.readlink(path))
 
 
 class Parcel:
@@ -116,7 +126,8 @@ class Parcel:
 
     def repo(self, root):
         self.repos.add(root)
-        self.files.update(os.fsencode(root) + b'/' + n for n in tree.manifest(root))
+        names = [os.fsencode(root) + b'/' + n for n in tree.manifest(root)]
+        self.files.update(n for n in names if not foreign_link(n))
 
     def folder(self, path):
         """Add everything below; False, adding nothing, when it is over the limits. Git trees in it go by Git's list."""
@@ -128,7 +139,7 @@ class Parcel:
                 continue
             for name in files:
                 full = os.path.join(folder, name)
-                if os.path.isfile(full) or os.path.islink(full):
+                if os.path.isfile(full) and not foreign_link(full):
                     names.add(os.fsencode(full))
                     size += os.lstat(full).st_size
             if len(names) > FILES or size > MEGABYTES << 20:
@@ -143,7 +154,7 @@ class Parcel:
         """Would someone who opens this path on the server find what is here?"""
         name = os.fsencode(path)
         return (name in self.files or any(path == r / '.git' or path.is_relative_to(r / '.git') for r in self.repos)
-                or path.is_dir() and any(f.startswith(name + b'/') for f in self.files))
+                or path.is_dir() and (any(f.startswith(name + b'/') for f in self.files) or not any(path.iterdir())))
 
     def check(self):
         """No value from this machine's own secret files may be in what is sent."""
@@ -173,21 +184,36 @@ def secrets():
     return words
 
 
-def opened(record, cwd):
-    """Files and folders of this machine that the tool calls of a session record asked for."""
-    found = set()
-    for line in record.read_text(errors='replace').splitlines():
-        message = json.loads(line).get('message') or {}
-        for part in message.get('content') or [] if message.get('role') == 'assistant' else []:
-            if isinstance(part, dict) and part.get('type') == 'toolCall':
-                args = part.get('arguments') or {}
-                words = [re.sub(r':[-\d,+]*(:raw)?$', '', w.strip()) for w in str(args.get('path') or '').split(';')]
-                words += re.findall(r'[\w./@+-]+', str(args.get('command') or ''))
-                found |= named_paths('\n'.join(map(str, args.values())))
-                found |= {Path(p) for w in words if w and '://' not in w
-                          for p in [os.path.normpath(os.path.join(cwd, w.partition('*')[0]))] if os.path.lexists(p)}
-    home = Path.home()
-    return {p for p in found if p.is_relative_to(home) and p not in (home, DEV, *LOOSE)}
+def asked(call, cwd):
+    """Files and folders of this machine that a tool call reaches for. Too many rather than too few."""
+    values = [str(v) for v in call.values()]
+    found = set().union(*map(named_paths, values))
+    text = re.sub(r"""(exclude[\w-]*[= ]|-path |!)['"]?[^\s'"]+""", ' ', ' '.join(values))
+    words = {w for w in re.findall(r'[\w./@+-]+', text) if not w.startswith('/')}
+    # A command may change folders first, so a relative name counts from every folder the call mentions.
+    folders = {cwd, *(p for p in found if p.is_dir()), *(cwd / w for w in words if (cwd / w).is_dir())}
+    for word in words:
+        found |= {Path(p) for f in folders for p in [os.path.normpath(f / word)] if os.path.lexists(p)}
+    above = {Path.home(), DEV, *LOOSE, *Path.home().parents}
+    return {p for p in found if p not in above and p.parts[1] != 'tmp'}
+
+
+class Watched(io.BytesIO):
+    """What a run with tools prints, held back until its end. Ends the run at the first call for something not sent."""
+
+    def __init__(self, parcel, cwd):
+        super().__init__()
+        self.parcel, self.cwd, self.rest, self.answer, self.told = parcel, cwd, b'', b'', False
+
+    def write(self, data):
+        *lines, self.rest = (self.rest + data).split(b'\n')
+        for line in lines:
+            before, mark, call = line.partition(b'\0call ')
+            self.answer += before if mark else line + b'\n'
+            self.told |= bool(mark)
+            for path in sorted(asked(json.loads(call), self.cwd)) if mark else ():
+                if not self.parcel.has(path):
+                    raise Stay(f'it asks for {path}, which was not sent')
 
 
 def plan(argv, stdin):
@@ -198,11 +224,9 @@ def plan(argv, stdin):
     job.omp, job.limit = local_version(), 3 * 3600
     cwd = Path(os.path.normpath(Path(options.pop('--cwd', '.')).absolute()))
     sessions = options.pop('--session-dir', None)
-    job.sessions = sessions and Path(sessions).absolute()
     texts = [*messages, stdin.decode(errors='surrogateescape'), options.get('--system-prompt', ''), options.get('--append-system-prompt', '')]
-    job.parcel, job.home = None, cwd
     if tools:
-        job.parcel = parcel = Parcel()
+        parcel = Parcel()
         for path in sorted({cwd, *(p for text in texts for p in named_paths(text))}):
             parcel.add(path)
         parcel.check()
@@ -210,7 +234,8 @@ def plan(argv, stdin):
         job.size = tree.size(Path('/'), job.trees[0][1])
         job.git = history.collect(parcel.repos, texts)
         job.cwd, job.paths = f'fs{cwd}', 'fs'
-        job.watch = [f'fs{path}' for path in sorted(parcel.loose)]
+        job.back = 'fs'
+        job.sink = Watched(parcel, cwd)
 
         def move(text):
             return re.sub(rf'(?:{re.escape(str(DEV))}|(?<![\w/])~/dev)(?![\w.-])', lambda _: f'{HERE}/fs{DEV}', text)
@@ -223,10 +248,14 @@ def plan(argv, stdin):
         options['--append-system-prompt'] = '\n\n'.join(filter(None, (options.get('--append-system-prompt'), about)))
         # `find` needs a judging model that the gateway does not serve; omp refuses to start when it is named.
         options['--tools'] = ','.join(t for t in tools.split(',') if t != 'find')
-        options.pop('--no-session', None)   # its tool calls are checked afterwards
-    if sessions or tools:
+        # The extension reports the tool calls; omp does not load one together with --no-tools.
+        del options['--no-tools']
+        options['--extension'] = f'{HERE}/watch.ts'
+    if sessions:
         options['--session-dir'] = f'{HERE}/out'
-        job.fetch, job.homeward = [('out', [b'.'], 'out')], 'out'
+        job.fetch, job.homeward = [('out', [b'.'], Path(sessions).absolute())], 'out'
+    if not tools and options.get('--mode', 'text') == 'text':
+        job.sink = io.BytesIO()   # nothing is printed until the end, so a lost run can start again
     job.stdin = stdin
     job.argv = [f'{HERE}/../../omp/{job.omp}/omp', '-p']
     for name, value in options.items():
@@ -237,34 +266,23 @@ def plan(argv, stdin):
 
 
 def run(job):
-    """Send it; nothing reaches the caller's folders or output before a run with tools has seen all it asked for."""
-    with tempfile.TemporaryDirectory(prefix='offload-omp-') as staging:
-        job.staging = Path(staging)
-        if job.parcel:
-            job.sink = io.BytesIO()
-        code = send(job, tell=False)
-        records = sorted((job.staging / 'out').rglob('*.jsonl'))
-        if job.parcel:
-            if code == 125 or not records:
-                raise Stay('the run on the server did not finish')
-            missed = sorted(p for r in records for p in opened(r, job.home) if not job.parcel.has(p))
-            if missed:
-                raise Stay(f'it asked for {missed[0]}, which was not sent')
-            lay(job.staging / 'fs', Path('/'))
-        if job.sessions and records:
-            lay(job.staging / 'out', job.sessions)
-        if job.parcel:
-            sys.stdout.buffer.write(job.sink.getvalue())
-            sys.stdout.buffer.flush()
-        return code
+    code = send(job, tell=False)
+    if isinstance(job.sink, Watched):
+        if not job.sink.told:
+            raise Stay('its tool calls were not reported')
+    if job.sink:
+        sys.stdout.buffer.write(job.sink.answer + job.sink.rest if isinstance(job.sink, Watched) else job.sink.getvalue())
+        sys.stdout.buffer.flush()
+    return code
 
 
 class Tunnel:
     """A port on the server's loopback that leads to the gateway here, for as long as this object is open."""
 
     def __init__(self, address):
-        self.child = sp.Popen([*SSH, '-N', '-oExitOnForwardFailure=yes', '-R', f'0:127.0.0.1:{login.GATEWAY}', address],
-                              stdin=sp.DEVNULL, stderr=sp.PIPE, start_new_session=True)
+        # `cat` ends with its input, so the tunnel cannot outlive this process however that ends.
+        self.child = sp.Popen([*SSH, '-oExitOnForwardFailure=yes', '-R', f'0:127.0.0.1:{login.GATEWAY}', address, 'cat'],
+                              stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.PIPE, start_new_session=True)
         for line in self.child.stderr:
             if match := re.match(rb'Allocated port (\d+) for remote forward', line):
                 self.port = int(match[1])
@@ -272,6 +290,7 @@ class Tunnel:
         raise ValueError(f'no way back from {address} (ssh exit {self.child.wait()})')
 
     def close(self):
+        self.child.stdin.close()
         self.child.terminate()
         self.child.wait()
 
@@ -304,8 +323,8 @@ def main(argv):
                 return text.replace(HERE, seat['dir'])
             go['argv'] = [here(a) for a in go['argv']]
             go['stdin'] = login.encode(here(job.stdin.decode(errors='surrogateescape')).encode(errors='surrogateescape'))
-            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port)}
-            go['env'] = {'OFFLOAD_GATEWAY_TOKEN': login.token(), 'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
+            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.port), 'watch.ts': WATCH.read_text()}
+            go['env'] = {'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
         job.before = before
         try:
             return run(job)
@@ -313,7 +332,9 @@ def main(argv):
             if 'is not installed' not in str(error) or not install(job.omp):
                 raise
             return run(job)
-    except (Stay, Unavailable) as error:
+    except (Stay, Unavailable, Lost, OSError, ValueError, sp.SubprocessError) as error:
+        # In JSON mode a lost run may have printed events. The run here prints its own after them, as when omp tries
+        # again by itself; readers take the last answer.
         note(f'runs here: {error}')
     finally:
         if tunnel:
