@@ -13,7 +13,11 @@ if [ ! -d "$opt/$commit" ]; then
   mv -T "$new" "$opt/$commit"
 fi
 touch "$opt/$commit"
+# The servers get the new tools before anyone asks for them, and lose the old ones after nobody does.
+servers=$("$opt/$commit/bin/offload" servers --names)
+for server in $servers; do "$opt/$commit/bin/offload" prepare --keep-old "$server"; done
 ln -sfn "$commit" "$opt/current"
 ln -sfn "$opt/current/bin/offload" "$HOME/.local/bin/offload"
+for server in $servers; do offload prepare "$server"; done
 ls -dt "$opt"/[0-9a-f]*/ | tail -n +4 | xargs -r rm -rf
 echo "offload $commit"

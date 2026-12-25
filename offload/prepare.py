@@ -78,7 +78,7 @@ def show(answer):
         note(' ', answer.get('done') or answer.get('why'))
 
 
-def prepare(name):
+def prepare(name, keep_old=False):
     server, env = servers()[name], env_name()
     note(f'{name}: tools {env}')
     values = dict(dir=server['dir'], arch=server['arch'], env=env, pixi=PIXI, sha=PIXI_SHA256[server['arch']],
@@ -88,7 +88,7 @@ def prepare(name):
         note(f'{name}: install failed')
         return 1
     line = f"cd {shlex.quote(server['dir'])} && exec env/{env}/.pixi/envs/default/bin/python3 -Iu -c {shlex.quote(CODE)}"
-    code, _ = ask(server, line, dict(do='ready', env=env, checks=CHECKS), show)
+    code, _ = ask(server, line, dict(do='ready', env=env, checks=CHECKS, keep_old=keep_old), show)
     if code:
         note(f'{name}: the check failed; it stays unusable')
         return 1

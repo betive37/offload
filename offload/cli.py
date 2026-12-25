@@ -6,7 +6,7 @@ import subprocess as sp
 import sys
 
 from . import tree
-from .config import MEMORY
+from .config import MEMORY, servers
 from .job import Job, Lost, Unavailable, note, send
 
 USAGE = """\
@@ -89,9 +89,12 @@ def main():
         if name == ['servers'] and not args:
             from .prepare import status
             return status()
-        if name == ['prepare'] and len(args) == 1:
+        if name == ['servers'] and args == ['--names']:
+            print(*servers())
+            return 0
+        if name == ['prepare'] and args and args[:-1] in ([], ['--keep-old']):
             from .prepare import prepare
-            return prepare(args[0])
+            return prepare(args[-1], keep_old=len(args) == 2)
         if name == ['gateway'] and args in (['start'], ['stop']):
             from . import login, omp
             return login.start(omp.PROVIDERS) if args == ['start'] else login.stop()

@@ -542,7 +542,8 @@ def ready_main(req):
     new = place / 'ready.new'
     new.write_text(json.dumps(dict(checks=list(req['checks']))))
     new.rename(place / 'ready.json')
-    retire('env', req['env'])
+    if not req['keep_old']:
+        retire('env', req['env'])
     return 0
 
 
