@@ -3,16 +3,20 @@
 Logins never leave this machine: omp on the server sends its model requests back through an SSH tunnel to the gateway
 here (see login.py). A run that does not fit goes on exactly as before, on this machine.
 """
+import io
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess as sp
 import sys
+import tempfile
 import urllib.request
 
 from . import history, login, tree
 from .config import MEMORY, SSH, servers
-from .job import Job, Unavailable, note, send
+from .job import Job, Unavailable, lay, note, send
 from .prepare import prepare_omp
 
 LOCAL = Path.home() / '.local/opt/omp-current/omp'
@@ -91,43 +95,55 @@ class Parcel:
     """The files to send, each at its own absolute path under fs/, and the repositories whose history goes along."""
 
     def __init__(self):
-        self.files, self.repos, self.bytes, self.loose = set(), set(), 0, 0
+        self.files, self.repos, self.loose = set(), set(), set()
 
     def add(self, path):
         if path.resolve() != path:
             raise Stay(f'{path} is a link')
+        home = next((loose for loose in LOOSE if path != loose and path.is_relative_to(loose)), None)
         root = tree.checkout(path)
         if root and root != Path.home():
             if sp.run(['git', 'check-ignore', '-q', '--', path], cwd=root, env=tree.git_env()).returncode == 0:
                 raise Stay(f'Git ignores {path}')
-            names = [os.fsencode(root) + b'/' + n for n in tree.manifest(root)]
-            inside = os.fsencode(path)
-            if path == root:
-                self.repos.add(root)
-            else:
-                names = [n for n in names if n == inside or n.startswith(inside + b'/')]
-            self.files.update(names)
-        elif any(path != loose and path.is_relative_to(loose) for loose in LOOSE):
-            for name in self.walk(path):
-                if name not in self.files:
-                    self.files.add(name)
-                    self.loose += 1
-                    self.bytes += os.lstat(name).st_size
-                if self.loose > FILES or self.bytes > MEGABYTES << 20:
-                    raise Stay(f'{path} is too large to send')
-        else:
+            self.repo(root)
+        elif not home:
             raise Stay(f'{path} is not sent anywhere')
+        if home:
+            # A review follows names it finds in the files around: send the whole folder of that piece of work.
+            whole = home / path.relative_to(home).parts[0]
+            if whole not in self.loose and not self.folder(whole) and not (root or self.folder(path)):
+                raise Stay(f'{path} is too large to send')
 
-    def walk(self, path):
-        if not path.is_dir():
-            yield os.fsencode(path)
-            return
-        for folder, folders, files in os.walk(path):
+    def repo(self, root):
+        self.repos.add(root)
+        self.files.update(os.fsencode(root) + b'/' + n for n in tree.manifest(root))
+
+    def folder(self, path):
+        """Add everything below; False, adding nothing, when it is over the limits. Git trees in it go by Git's list."""
+        names, repos, size = set(), set(), 0
+        for folder, folders, files in os.walk(path) if path.is_dir() else [(path.parent, [], [path.name])]:
             if '.git' in folders or '.git' in files:
                 folders.clear()
-                yield from (os.fsencode(folder) + b'/' + n for n in tree.manifest(Path(folder)))
-            else:
-                yield from (os.fsencode(os.path.join(folder, name)) for name in files)
+                repos.add(Path(folder))
+                continue
+            for name in files:
+                full = os.path.join(folder, name)
+                if os.path.isfile(full) or os.path.islink(full):
+                    names.add(os.fsencode(full))
+                    size += os.lstat(full).st_size
+            if len(names) > FILES or size > MEGABYTES << 20:
+                return False
+        self.files |= names
+        self.loose.add(path)
+        for root in repos - self.repos:
+            self.repo(root)
+        return True
+
+    def has(self, path):
+        """Would someone who opens this path on the server find what is here?"""
+        name = os.fsencode(path)
+        return (name in self.files or any(path == r / '.git' or path.is_relative_to(r / '.git') for r in self.repos)
+                or path.is_dir() and any(f.startswith(name + b'/') for f in self.files))
 
     def check(self):
         """No value from this machine's own secret files may be in what is sent."""
@@ -157,24 +173,44 @@ def secrets():
     return words
 
 
+def opened(record, cwd):
+    """Files and folders of this machine that the tool calls of a session record asked for."""
+    found = set()
+    for line in record.read_text(errors='replace').splitlines():
+        message = json.loads(line).get('message') or {}
+        for part in message.get('content') or [] if message.get('role') == 'assistant' else []:
+            if isinstance(part, dict) and part.get('type') == 'toolCall':
+                args = part.get('arguments') or {}
+                words = [re.sub(r':[-\d,+]*(:raw)?$', '', w.strip()) for w in str(args.get('path') or '').split(';')]
+                words += re.findall(r'[\w./@+-]+', str(args.get('command') or ''))
+                found |= named_paths('\n'.join(map(str, args.values())))
+                found |= {Path(p) for w in words if w and '://' not in w
+                          for p in [os.path.normpath(os.path.join(cwd, w.partition('*')[0]))] if os.path.lexists(p)}
+    home = Path.home()
+    return {p for p in found if p.is_relative_to(home) and p not in (home, DEV, *LOOSE)}
+
+
 def plan(argv, stdin):
     """The job for these arguments, or Stay."""
     options, messages = parse(argv)
     tools = options.get('--tools')
     job = Job('omp', 1536 if tools else MEMORY['omp'], f"omp {options['--model']}", [], 'fs')
     job.omp, job.limit = local_version(), 3 * 3600
-    cwd = Path(options.pop('--cwd', '.')).absolute()
+    cwd = Path(os.path.normpath(Path(options.pop('--cwd', '.')).absolute()))
     sessions = options.pop('--session-dir', None)
+    job.sessions = sessions and Path(sessions).absolute()
     texts = [*messages, stdin.decode(errors='surrogateescape'), options.get('--system-prompt', ''), options.get('--append-system-prompt', '')]
+    job.parcel, job.home = None, cwd
     if tools:
-        parcel = Parcel()
-        for path in sorted({Path(os.path.normpath(cwd)), *(p for text in texts for p in named_paths(text))}):
+        job.parcel = parcel = Parcel()
+        for path in sorted({cwd, *(p for text in texts for p in named_paths(text))}):
             parcel.add(path)
         parcel.check()
         job.trees = [(Path('/'), sorted(n[1:] for n in parcel.files), 'fs')]
         job.size = tree.size(Path('/'), job.trees[0][1])
         job.git = history.collect(parcel.repos, texts)
-        job.cwd, job.paths = f'fs{os.path.normpath(cwd)}', 'fs'
+        job.cwd, job.paths = f'fs{cwd}', 'fs'
+        job.watch = [f'fs{path}' for path in sorted(parcel.loose)]
 
         def move(text):
             return re.sub(rf'(?:{re.escape(str(DEV))}|(?<![\w/])~/dev)(?![\w.-])', lambda _: f'{HERE}/fs{DEV}', text)
@@ -185,9 +221,12 @@ def plan(argv, stdin):
                 options[name] = move(options[name])
         about = NOTE.format(dev=DEV, here=HERE)
         options['--append-system-prompt'] = '\n\n'.join(filter(None, (options.get('--append-system-prompt'), about)))
-    if sessions:
+        # `find` needs a judging model that the gateway does not serve; omp refuses to start when it is named.
+        options['--tools'] = ','.join(t for t in tools.split(',') if t != 'find')
+        options.pop('--no-session', None)   # its tool calls are checked afterwards
+    if sessions or tools:
         options['--session-dir'] = f'{HERE}/out'
-        job.fetch, job.homeward = [('out', [b'.'], Path(sessions).absolute())], 'out'
+        job.fetch, job.homeward = [('out', [b'.'], 'out')], 'out'
     job.stdin = stdin
     job.argv = [f'{HERE}/../../omp/{job.omp}/omp', '-p']
     for name, value in options.items():
@@ -195,6 +234,29 @@ def plan(argv, stdin):
             job.argv += [name] if value is True else [name, value]
     job.argv += messages
     return job
+
+
+def run(job):
+    """Send it; nothing reaches the caller's folders or output before a run with tools has seen all it asked for."""
+    with tempfile.TemporaryDirectory(prefix='offload-omp-') as staging:
+        job.staging = Path(staging)
+        if job.parcel:
+            job.sink = io.BytesIO()
+        code = send(job, tell=False)
+        records = sorted((job.staging / 'out').rglob('*.jsonl'))
+        if job.parcel:
+            if code == 125 or not records:
+                raise Stay('the run on the server did not finish')
+            missed = sorted(p for r in records for p in opened(r, job.home) if not job.parcel.has(p))
+            if missed:
+                raise Stay(f'it asked for {missed[0]}, which was not sent')
+            lay(job.staging / 'fs', Path('/'))
+        if job.sessions and records:
+            lay(job.staging / 'out', job.sessions)
+        if job.parcel:
+            sys.stdout.buffer.write(job.sink.getvalue())
+            sys.stdout.buffer.flush()
+        return code
 
 
 class Tunnel:
@@ -246,11 +308,11 @@ def main(argv):
             go['env'] = {'OFFLOAD_GATEWAY_TOKEN': login.token(), 'PI_NATIVES_DIR': f"{seat['dir']}/../../omp/{job.omp}/natives"}
         job.before = before
         try:
-            return send(job, tell=False)
+            return run(job)
         except Unavailable as error:
             if 'is not installed' not in str(error) or not install(job.omp):
                 raise
-            return send(job, tell=False)
+            return run(job)
     except (Stay, Unavailable) as error:
         note(f'runs here: {error}')
     finally:

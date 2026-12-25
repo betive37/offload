@@ -20,6 +20,8 @@ echo "args: ${@: -1}"
 echo "stdin: $(cat)"
 for a; do [ "$prev" = --session-dir ] && out=$a; prev=$a; done
 [ -z "$out" ] || { mkdir -p "$out"; echo "{\"cwd\":\"$PWD\"}" >"$out/s.jsonl"; }
+[[ ${@: -1} != *OPEN\ * ]] || printf '{"message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cat %s"}}]}}\n' "${@: -1}" >>"$out/s.jsonl"
+[[ ${@: -1} != *WRITE\ * ]] || { last=${@: -1}; cd "${last##*WRITE }"; echo "seen $OLDPWD" >found.md; echo changed >old.md; }
 cat ~/.omp/agent/models.yml; echo; echo "pass: $OFFLOAD_GATEWAY_TOKEN"
 [ ! -d .git ] || { git status --porcelain; git log --format=%s; git diff; git diff --staged; }
 for word in ${@: -1}; do [[ $word != /* ]] || [ ! -f "$word" ] || { echo "file: $word"; cat "$word"; }; done
@@ -137,8 +139,38 @@ def test_reviews_of_what_is_not_sent_stay_here(home):
                       f'{scratch}/leak.txt:3': 'holds a secret', f'{dev}/other': 'not sent anywhere'}.items():
         code, _, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {text}')
         assert code == 9 and why in err, (text, err)
+    (scratch / 'leak.txt').unlink()
     code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'see {scratch}/fine.txt')
     assert (code, err) == (4, '')
+
+
+@pytest.mark.parametrize('asked, there', [('dev/scratch/task/deep/beside.md', True), ('../project/code.py', True), ('.git/HEAD', True), ('.env', False),
+                                          ('dev/scratch/other/x.md', False), ('../elsewhere/y', False)])
+def test_a_run_that_asked_for_something_that_was_not_sent_is_repeated_here(home, asked, there):
+    commit(home)
+    for name in ('scratch/task/named.md', 'scratch/task/deep/beside.md', 'scratch/other/x.md', 'elsewhere/y'):
+        path = home.folder / 'dev' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    record = home.folder / 'sessions'
+    asked = str(home.folder / asked) if asked.startswith('dev/') else asked
+    # The task names the folder "task"; the run then opens `asked` on its own.
+    omp_file = home.root / 'omp/1.2.3/omp'
+    omp_file.write_text(omp_file.read_text().replace('cat %s"', f'cat {asked} #%s"'))
+    code, out, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), f'OPEN {home.folder}/dev/scratch/task/named.md')
+    if there:
+        assert (code, err) == (4, '') and (record / 's.jsonl').exists()
+    else:
+        assert (code, out) == (9, 'HERE 1 \n') and 'was not sent' in err and not record.exists()
+
+
+def test_files_a_review_writes_come_back(home):
+    commit(home)
+    place = home.folder / 'dev/scratch/task'
+    (place / 'old.md').write_text('as it was')
+    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), f'WRITE {place}')
+    assert code == 4 and 'old.md exists' in err
+    assert (place / 'found.md').read_text() == f'seen {home.repo}\n' and (place / 'old.md').read_text() == 'as it was'
 
 
 @pytest.mark.parametrize('settings', [dict(down=True), dict(ready=False)])

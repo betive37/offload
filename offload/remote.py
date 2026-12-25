@@ -410,14 +410,34 @@ def execute(job, req, go, lease):
         return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin)
 
 
-def homeward(job, folder):
-    """Session records name files by their path here; put the sender's paths back."""
-    for path in (job / folder).rglob('*'):
-        if path.is_file() and not path.is_symlink():
-            data = path.read_bytes()
-            fixed = data.replace(f'{job}/fs/'.encode(), b'/')
-            if fixed != data:
-                path.write_bytes(fixed)
+def made(job, folders, since):
+    """Files below these folders written since then. None when they are too many to bring back. Skips caches that say so."""
+    found, size = [], 0
+    for top in folders:
+        for folder, inner, files in os.walk(job / top):
+            if 'CACHEDIR.TAG' in files or '.git' in inner or '.git' in files:
+                inner.clear()
+                continue
+            for name in files:
+                path = Path(folder, name)
+                stat = path.lstat()
+                if stat.st_ctime_ns > since and path.is_file():
+                    found.append(path)
+                    size += stat.st_size
+                    if len(found) > 5000 or size > 200 << 20:
+                        return None
+    return found
+
+
+def homeward(job, paths):
+    """Text written here names files by their path here; put the sender's paths back."""
+    here = f'{job}/fs/'.encode()
+    for path in paths:
+        data = path.read_bytes()
+        if here in data:
+            with contextlib.suppress(UnicodeDecodeError):
+                data.decode()
+                path.write_bytes(data.replace(here, b'/'))
 
 
 def job_main(req):
@@ -433,17 +453,23 @@ def job_main(req):
             git(CACHE / 'git', 'init', '-q', '--bare', key, env=req['env'])
         say(state='seat', job=job.name, dir=str(job))
         go = lease.message()
+        end = {}
+        (job / 'start').touch()
         try:
             code = execute(job, req, go, lease)
+            if go.get('watch'):
+                new = made(job, go['watch'], (job / 'start').stat().st_ctime_ns)
+                homeward(job, new or [])
+                end['made'] = new and [str(p.relative_to(job)) for p in new]
             if go.get('homeward'):
-                homeward(job, go['homeward'])
+                homeward(job, [p for p in (job / go['homeward']).rglob('*') if p.is_file() and not p.is_symlink()])
         except TimeLimit:
             code = 124
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             note(error)
             code = 125
         lease.deadline = None
-        os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps({'code': code}).encode() + b'\n')
+        os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps({**end, 'code': code}).encode() + b'\n')
         if go.get('fetch'):
             lease.message()
         if go.get('keep'):

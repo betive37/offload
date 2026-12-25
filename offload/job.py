@@ -6,6 +6,7 @@ import re
 import secrets
 import selectors
 import shlex
+import shutil
 import signal
 import subprocess as sp
 import sys
@@ -169,7 +170,7 @@ def find_seat(names, table, request, beat, tell=True):
 
 
 def rsync(server, env, seat, args, files, cwd, timeout=1200):
-    base = [ '/usr/bin/rsync', '-lpt', '--from0', '--files-from=-', '--safe-links',
+    base = ['/usr/bin/rsync', '-lptz', '--compress-choice=zstd', '--compress-level=1', '--from0', '--files-from=-', '--safe-links',
             f"--rsync-path=nice -n 15 ionice -c 3 {shlex.quote(server['dir'])}/{tools(server, env)}/rsync", '-e', shlex.join(SSH)]
     child = sp.Popen([*base, *args], cwd=cwd, stdin=sp.PIPE, start_new_session=True)
     try:
@@ -188,6 +189,9 @@ class Job:
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
         self.trees = []       # (local folder, [relative names], folder in the job)
         self.fetch = []       # (folder in the job, [relative names], local folder)
+        self.staging = Path('/')   # local folders that are relative start here
+        self.watch = []       # folders in the job; files the command made there come back too
+        self.sink = None      # where output goes instead of our stdout
         self.limit, self.keep, self.install = 3600, False, False
         self.omp = None       # the omp version it needs
         self.git = None       # history to push: see history.py
@@ -195,6 +199,18 @@ class Job:
         self.homeward = None  # folder in the job whose files get local paths back before they are fetched
         self.before = None    # called with (server, seat, go) between the copy and the start; may complete `go`
         self.size = 0         # bytes to copy
+
+
+def lay(source, target):
+    """Move files to their places; one that exists there stays as it is."""
+    for path in sorted(source.rglob('*')) if source.is_dir() else []:
+        if path.is_symlink() or path.is_file():
+            place = target / path.relative_to(source)
+            if os.path.lexists(place):
+                note(f'{place} exists; the version from the server was dropped')
+            else:
+                place.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(path, place)
 
 
 def eligible(table, kind, arch=None, server=None):
@@ -226,12 +242,13 @@ def send(job, arch=None, server=None, tell=True):
         if tell:
             note(f"{channel.name}:{seat['dir']} {shlex.join(job.argv)[:200]}")
         go = dict(argv=job.argv, cwd=job.cwd, limit=job.limit, keep=job.keep,
-                  install=job.install, fetch=bool(job.fetch), homeward=job.homeward)
+                  install=job.install, fetch=bool(job.fetch), homeward=job.homeward, watch=job.watch)
         try:
             if request['size'] >= 200:
                 note(f"copying {request['size']} MB; if that is a build folder, ignore it in Git")
             for local, files, folder in job.trees:
-                if code := rsync(target, env, seat, ['--mkpath', '--', './', f"{target['ssh']}:{seat['dir']}/{folder}/"], files, local):
+                # 24: a file went away in the meantime
+                if (code := rsync(target, env, seat, ['--mkpath', '--ignore-missing-args', '--', './', f"{target['ssh']}:{seat['dir']}/{folder}/"], files, local)) not in (0, 24):
                     raise ValueError(f'copying failed (rsync {code})')
             if job.git:
                 go['git'] = job.git['push'](target, env, seat)
@@ -241,7 +258,7 @@ def send(job, arch=None, server=None, tell=True):
             raise Unavailable(f'{channel.name}: {error}') from error
         beat.send(channel, go)
         old = f"{seat['dir']}/{job.paths}/".encode() if job.paths else b''
-        output = Output(sys.stdout.buffer, f'\0offload:{mark}:'.encode(), old, b'/')
+        output = Output(job.sink or sys.stdout.buffer, f'\0offload:{mark}:'.encode(), old, b'/')
         output.feed(channel.buffer)
         while data := channel.child.stdout.read1(65536):
             if output.feed(data):
@@ -250,9 +267,13 @@ def send(job, arch=None, server=None, tell=True):
             output.put(output.buffer)
             note(f'the connection to {channel.name} was lost; the result is unknown')
             return 125
-        code = json.loads(output.end)['code']
-        for folder, files, local in job.fetch:
-            Path(local).mkdir(parents=True, exist_ok=True)
+        end = json.loads(output.end)
+        code, made = end['code'], end.get('made', [])
+        if made is None:
+            note(f'it made more files on {channel.name} than are brought back')
+        for folder, files, local in job.fetch + ([('.', list(map(os.fsencode, made)), '.')] if made else []):
+            local = job.staging / local
+            local.mkdir(parents=True, exist_ok=True)
             if failed := rsync(target, env, seat, ['-r', '--', f"{target['ssh']}:{seat['dir']}/{folder}/", './'], files, local):
                 note(f'bringing results back failed (rsync {failed})')
                 code = code or 125
