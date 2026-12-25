@@ -1,0 +1,19 @@
+#!/bin/bash
+# Install the committed state: ~/.local/opt/offload/<commit>, the `current` link and ~/.local/bin/offload.
+# Go back with: ln -sfn <commit> ~/.local/opt/offload/current   (the last three stay)
+set -euo pipefail
+cd "$(dirname "$0")"
+[ -z "$(git status --porcelain)" ] || { echo "commit first" >&2; exit 1; }
+commit=$(git rev-parse --short=12 HEAD) opt=$HOME/.local/opt/offload
+mkdir -p "$opt"
+if [ ! -d "$opt/$commit" ]; then
+  new=$(mktemp -d "$opt/new.XXXXXX")
+  git archive HEAD bin offload shims servers.toml pixi.toml pixi.lock | tar -x -C "$new"
+  chmod 755 "$new"
+  mv -T "$new" "$opt/$commit"
+fi
+touch "$opt/$commit"
+ln -sfn "$commit" "$opt/current"
+ln -sfn "$opt/current/bin/offload" "$HOME/.local/bin/offload"
+ls -dt "$opt"/[0-9a-f]*/ | tail -n +4 | xargs -r rm -rf
+echo "offload $commit"

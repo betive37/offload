@@ -288,9 +288,10 @@ def environment(job, req):
     for folder in (cargo, home / '.config', home / '.cache', tmp):
         folder.mkdir(parents=True)
     cache = CACHE / 'cargo'
-    (cache / 'registry').mkdir(parents=True, exist_ok=True)
-    # Cargo locks the registry via files in CARGO_HOME, not in registry/.
-    for name in ('registry', '.package-cache', '.package-cache-mutate', '.global-cache'):
+    for name in ('registry', 'git'):
+        (cache / name).mkdir(parents=True, exist_ok=True)
+    # Cargo locks its downloads via files in CARGO_HOME, not in registry/ or git/.
+    for name in ('registry', 'git', '.package-cache', '.package-cache-mutate', '.global-cache'):
         (cargo / name).symlink_to(cache / name)
     tools = ROOT / 'env' / req['env'] / '.pixi/envs/default'
     env = json.loads((ROOT / 'env' / req['env'] / 'env.json').read_text())

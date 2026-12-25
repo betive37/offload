@@ -38,8 +38,8 @@ def test_unused_tool_sets_go_and_used_ones_stay(world):
 def test_a_failed_check_leaves_the_server_unusable_and_removes_nothing(world):
     root = world.server('one', {'run': 1})
     world.tools(root, OLD)
-    code, out, _ = prepare(world, root, {'good': 'true', 'bad': 'echo broken; false'})
-    assert code == 1 and b'FAIL bad      broken' in out
+    code, _, err = prepare(world, root, {'good': 'true', 'bad': 'echo broken; false'})
+    assert code == 1 and 'FAIL bad      broken' in err
     assert not (root / 'env' / env_name() / 'ready.json').exists() and (root / 'env' / OLD).is_dir()
     assert 'not prepared' in world.run('run', '--', 'true')[2]
     until(lambda: not list((root / 'j').iterdir()))

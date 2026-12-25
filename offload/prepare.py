@@ -73,14 +73,14 @@ def ask(server, line, request, show=None):
 
 def show(answer):
     if 'check' in answer:
-        print(f"  {'ok  ' if answer['ok'] else 'FAIL'} {answer['check']:<8} {answer['text']}", flush=True)
+        note(f"  {'ok  ' if answer['ok'] else 'FAIL'} {answer['check']:<8} {answer['text']}")
     else:
-        print(' ', answer.get('done') or answer.get('why'), flush=True)
+        note(' ', answer.get('done') or answer.get('why'))
 
 
 def prepare(name):
     server, env = servers()[name], env_name()
-    print(f'{name}: tools {env}', flush=True)
+    note(f'{name}: tools {env}')
     values = dict(dir=server['dir'], arch=server['arch'], env=env, pixi=PIXI, sha=PIXI_SHA256[server['arch']],
                   toml=(HOME / 'pixi.toml').read_text(), lock=(HOME / 'pixi.lock').read_text())
     script = ''.join(f'{k}={shlex.quote(v)}\n' for k, v in values.items()) + INSTALL
@@ -96,7 +96,7 @@ def prepare(name):
         from .omp import local_version  # omp.py imports this file
         if code := prepare_omp(name, local_version()):
             return code
-    print(f'{name}: ready', flush=True)
+    note(f'{name}: ready')
     return 0
 
 

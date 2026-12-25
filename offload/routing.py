@@ -1,4 +1,4 @@
-"""One command table for lane shims, the agy broker and explicit rtest calls."""
+"""One command table for the shims and the agy channel."""
 import re
 from pathlib import PurePosixPath
 

@@ -29,6 +29,7 @@ Restart=on-failure
 RestartSec=5
 # omp waits up to 125 s for a token refresh in flight; killing it earlier would lose the login
 TimeoutStopSec=140
+SuccessExitStatus=143
 MemoryHigh=1G
 
 [Install]
