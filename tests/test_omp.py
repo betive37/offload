@@ -262,6 +262,42 @@ def test_a_moved_run_without_a_record_begins_again_with_its_input(home):
     assert (home.folder / 'dev/scratch/task/n.md').read_text() == 'new\n'
 
 
+@pytest.mark.parametrize('known', [True, False])
+def test_a_record_with_pictures_is_taken_up_only_with_them(home, known):
+    commit(home)
+    seen, blobs = 'a' * 64, home.folder / '.omp19/agent/blobs'
+    blobs.mkdir(parents=True)
+    if known:
+        (blobs / seen).touch()
+    record = home.folder / 'sessions'
+    home.does(f'echo "blob:sha256:{seen}" >>"$out/s.jsonl"; ' + CALL.format(call='{"command":"cat .env"}', then=1000))
+    code, out, _ = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), 'x', stdin=b'text')
+    assert code == 9 and out == ('HERE 1 \n' if known else 'HERE 1 text\n')
+    assert ('--resume' in (home.folder / 'args').read_text()) == (record / 's.jsonl').exists() == known
+
+
+@pytest.mark.parametrize('line', ['rm "$out/s.jsonl"', 'cp "$out/s.jsonl" "$out/t.jsonl"'])
+def test_only_the_runs_own_record_is_taken_up(home, line):
+    commit(home)
+    record = home.folder / 'sessions'
+    record.mkdir()
+    (record / 'old.jsonl').write_text('another run')
+    home.does(line + '; ' + CALL.format(call='{"command":"cat .env"}', then=1000))
+    assert omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), 'x', stdin=b'text')[:2] == (9, 'HERE 1 text\n')
+    assert '--resume' not in (home.folder / 'args').read_text() and [p.name for p in record.iterdir()] == ['old.jsonl']
+
+
+def test_a_stop_that_comes_after_the_end_does_not_cut_the_fetching_short(home):
+    commit(home)
+    late = """import offload.job as j, time; send, rsync = j.Beat.send, j.rsync
+def slow(self, channel, message): time.sleep(.5 if 'stop' in message else 0); send(self, channel, message)
+def fetch(*args, **kwargs): time.sleep(.3 if any('/out/' in a for a in args[3]) else 0); return rsync(*args, **kwargs)
+j.Beat.send, j.rsync = slow, fetch"""
+    home.does(CALL.format(call='{"command":"cat .env"}', then=0))
+    code, _, err = omp(home, *REVIEW, '--session-dir', str(home.folder / 'sessions'), '--cwd', str(home.repo), 'x', begin=f'exec({late!r}); ')
+    assert code == 9 and 'failed' not in err and '--resume' in (home.folder / 'args').read_text()
+
+
 def test_a_run_whose_calls_are_not_reported_is_repeated_here(home):
     commit(home)
     (home.root / 'omp/1.2.3/omp').write_text('#!/bin/sh\necho answer\n')

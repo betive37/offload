@@ -21,6 +21,7 @@ LOCAL = Path.home() / '.local/opt/omp-current/omp'
 WRAPPER = Path.home() / '.local/opt/omp-run/omp'
 DEV = Path.home() / 'dev'
 BRIEFS = Path.home() / '.dori/briefs'         # the lead's orders to a work session; one file at a time
+BLOBS = Path.home() / '.omp19/agent/blobs'
 WATCH = Path(__file__).with_name('watch.ts')
 LOOSE = (DEV / 'scratch', DEV / 'reports')   # files outside Git that may be sent when a task names them
 PROVIDERS = ('anthropic/', 'openai-codex/')
@@ -347,8 +348,19 @@ def plan(argv, stdin):
     return job
 
 
-def newest(folder):
-    return max(folder.glob('*.jsonl'), key=lambda p: p.stat().st_mtime, default=None)
+def record(job):
+    """The session record this run brought back, if it can be taken up here. One that cannot is removed: the run that
+    begins again writes its own."""
+    names = [job.fetch[0][2] / name for name in job.records] if job.fetch else []
+    if len(names) == 1 and job.fetched:
+        # Pictures are not in the record, only their hashes; the run here would go on without having seen them.
+        pictures = set(re.findall(rb'blob:sha256:([0-9a-f]{64})', names[0].read_bytes()))
+        if all((BLOBS / p.decode()).exists() for p in pictures):
+            return names[0]
+    for path in names:
+        path.unlink(missing_ok=True)
+        if path.with_suffix('').is_dir():
+            shutil.rmtree(path.with_suffix(''))
 
 
 def take_up(argv, moved):
@@ -365,7 +377,7 @@ def run(job):
         if not job.sink.told:
             raise Stay('its tool calls were not reported')
         if job.sink.enough:
-            raise Moved(job.sink.enough, newest(job.fetch[0][2]) if job.fetch else None)
+            raise Moved(job.sink.enough, record(job))
     if job.sink:
         sys.stdout.buffer.write(job.sink.answer + job.sink.rest if isinstance(job.sink, Watched) else job.sink.getvalue())
         sys.stdout.buffer.flush()

@@ -359,8 +359,7 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
                 while child.poll() is None:
                     reap_adopted(child.pid)
                     lease.wait(SILENT, reader)
-                    if lease.inbox:   # the sender has seen enough
-                        lease.inbox.clear()
+                    if any('stop' in message for message in lease.inbox):   # the sender has seen enough
                         return 143
             except TimeLimit:
                 note('time limit reached')
@@ -472,18 +471,19 @@ def results(job, req, go):
     """After the command: what it left to bring back. Trouble here does not change the command's exit code."""
     if go.get('homeward'):
         homeward(job, [p for p in (job / go['homeward']).rglob('*') if p.is_file() and not p.is_symlink()])
+    records = {'records': sorted(p.name for p in (job / go['homeward']).glob('*.jsonl'))} if go.get('homeward') else {}
     if not go.get('back'):
-        return {}
+        return records
     try:
         new = made(job / go['back'], (job / 'start').stat().st_ctime_ns, req['env'])
         homeward(job, new or [])
         lost = sorted(p.name for p in (job / 'home').iterdir() if not p.name.startswith('.'))
         if lost:
             note('written to the home folder there and not brought back:', *lost[:20])
-        return {'made': new and [str(p.relative_to(job / go['back'])) for p in new]}
+        return {**records, 'made': new and [str(p.relative_to(job / go['back'])) for p in new]}
     except OSError as error:
         note(error)
-        return {'made': None}
+        return {**records, 'made': None}
 
 
 def job_main(req):
@@ -512,7 +512,8 @@ def job_main(req):
         lease.deadline = None
         os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps({**end, 'code': code}).encode() + b'\n')
         if go.get('fetch'):
-            lease.message()
+            while 'done' not in lease.message():
+                pass   # a stop that came when the command had just ended
         if go.get('keep'):
             kept = True
             place = ROOT / 'kept' / job.name

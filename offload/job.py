@@ -198,6 +198,7 @@ class Job:
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
         self.trees = []       # (local folder, [relative names], folder in the job)
         self.fetch = []       # (folder in the job, [relative names], local folder)
+        self.records, self.fetched = [], True   # after the run: session records it left, and whether everything came
         self.back = None      # folder in the job that stands for /; files the command wrote there come back
         self.unchanged = {}   # file sent (bytes, absolute) -> its state then; only while that holds may it be replaced
         self.folders = []     # folders in the job to make
@@ -269,17 +270,17 @@ def send(job, arch=None, server=None, tell=True):
                 break
             if job.sink and job.sink.enough and not stopped:
                 stopped = True   # end the command, then bring back what there is as usual
-                beat.send(channel, {})
+                beat.send(channel, {'stop': 1})
         else:
             output.put(output.buffer)
             raise Lost(f'the connection to {channel.name} was lost; the result is unknown')
         end = json.loads(output.end)
-        code, made = end['code'], end.get('made', [])
+        code, made, job.records = end['code'], end.get('made', []), end.get('records', [])
         for folder, files, local in job.fetch:
             local.mkdir(parents=True, exist_ok=True)
             if failed := rsync(target, env, seat, ['-r', '--no-implied-dirs', '--', f"{target['ssh']}:{seat['dir']}/{folder}/", './'], files, local):
                 note(f'bringing results back failed (rsync {failed})')
-                code = code or 125
+                code, job.fetched = code or 125, False
         if made is None:
             raise Lost(f'what it wrote on {channel.name} could not be brought back')
         made = [os.fsencode(p) for p in made]
@@ -290,7 +291,7 @@ def send(job, arch=None, server=None, tell=True):
             args = ['--no-implied-dirs', '--no-perms', '--', f"{target['ssh']}:{seat['dir']}/{job.back}/", './']
             if failed := rsync(target, env, seat, args, files, '/'):
                 raise Lost(f'bringing back what it wrote failed (rsync {failed})')
-        beat.send(channel, {})
+        beat.send(channel, {'done': 1})
         return code
     finally:
         for sig in signals:
