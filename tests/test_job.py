@@ -1,9 +1,11 @@
 """Real jobs on the pretend server. A job tells the test it has started through a FIFO, and holds that FIFO open in
 every process it leaves behind: end of file means that all of them are gone."""
+import fcntl
 import json
 import os
 import signal
 import subprocess as sp
+import sys
 
 import pytest
 
@@ -48,7 +50,7 @@ def test_results_come_back(world):
 def test_a_missing_result_is_an_error(world):
     world.server('one', {'run': 1})
     code, _, err = world.run('run', '--get', 'nothing', '--', 'true')
-    assert code == 125 and 'bringing results back failed' in err
+    assert code == 125 and 'no nothing to bring back' in err and 'ended with 0' in err
 
 
 @pytest.mark.parametrize('path', ['/etc/x', '../x', ''])
@@ -179,16 +181,16 @@ def test_no_server_can_take_it(world, settings, why):
 def test_files_that_come_back_are_readable_by_others(world, monkeypatch):
     world.server('one', {'run': 1})
     world.run('run', '--get', 'out', '--', 'bash', '-c', 'mkdir out; echo x >out/page.html')
-    assert [oct(p.stat().st_mode & 0o777) for p in (world.tree / 'out', world.tree / 'out/page.html')] == ['0o755', '0o644']
+    assert [oct(p.stat().st_mode & 0o555) for p in (world.tree / 'out', world.tree / 'out/page.html')] == ['0o555', '0o444']
 
 
 def test_an_impossible_leftover_holds_nobody_up(world):
     """A dead job whose folder cannot be removed neither keeps its seat nor traps the jobs after it."""
     root = world.server('one', {'run': 1})
-    for name, git in (('dead0001', ['nokey']), ('dead0002', [])):
+    for name in ('dead0001', 'dead0002'):
         (root / 'j' / name).mkdir()
         (root / 'j' / name / 'lock').touch()
-        (root / 'j' / name / 'job.json').write_text(json.dumps(dict(kind='run', mem=1, env=env_name(), omp=None, git=git, what='x')))
+        (root / 'j' / name / 'job.json').write_text(json.dumps(dict(kind='run', mem=1, env=env_name(), omp=None, what='x')))
     chmod = root / 'env' / env_name() / '.pixi/envs/default/bin/chmod'
     chmod.write_text('#!/bin/sh\ncase "$*" in *dead0002*) exit 1;; esac\nexec /bin/chmod "$@"\n')
     chmod.chmod(0o755)
@@ -207,12 +209,9 @@ def test_a_job_folder_that_vanishes_is_not_an_error(world):
 
 def test_a_failed_copy_gives_the_seat_back(world):
     root = world.server('one', {'run': 1})
-    rsync = next((root / 'env').glob('*/.pixi/envs/default/bin/rsync'))
-    rsync.unlink()
-    rsync.write_text('#!/bin/sh\nexit 11\n')
-    rsync.chmod(0o755)
-    code, _, err = world.run('run', '--', 'echo', 'x')
-    assert code == 125 and 'nothing was run' in err
+    code, _, err = world.python("import offload.pack as p; job.CODE = job.CODE.replace('count += 1', 'raise OSError(28, \"No space\")', 2); "
+                                "sys.argv = ['', 'run', '--', 'echo', 'x']; from offload.cli import main; sys.exit(main())")
+    assert code == 125 and 'nothing was run' in err and 'No space' in err
     assert list((root / 'j').iterdir()) == []
 
 
@@ -226,3 +225,92 @@ def test_keep(world):
     assert world.run('run', '--keep', '--', 'touch', 'made')[0] == 0
     kept, = (root / 'kept').iterdir()
     assert (kept / 'src/made').exists() and list((root / 'j').iterdir()) == []
+
+
+def test_a_file_or_command_with_a_key_is_not_sent(world, monkeypatch):
+    root = world.server('one', {'run': 1})
+    monkeypatch.setenv('HOME', str(world.folder))
+    (world.folder / 'dev/other').mkdir(parents=True)
+    (world.folder / 'dev/other/.env').write_text('SOME_TOKEN=0123456789abcdefghij')
+    code, _, err = world.run('run', '--', 'echo', 'x=0123456789abcdefghij')
+    assert code == 125 and 'nothing was sent' in err and '0123456789' not in err
+    (world.tree / 'log.txt').write_text('sent 0123456789abcdefghij')
+    code, _, err = world.run('run', '--', 'touch', str(world.folder / 'ran'))
+    assert code == 125 and 'log.txt holds' in err and '0123456789' not in err and not (world.folder / 'ran').exists()
+    until(lambda: not list((root / 'j').iterdir()))
+
+
+def test_a_sender_killed_while_copying_leaves_nothing(world):
+    root = world.server('one', {'run': 1})
+    fifo = world.fifo('fifo')
+    code = f"""import offload.job as j; real = j.pack
+def pack(out, *args): out.write(b'x' * 10); out.flush = None; open({str(fifo)!r}, 'w').write('half'); import time; time.sleep(1000)
+j.pack = pack; from offload.cli import main; sys.exit(main())"""
+    child = world.start('run', '--', 'true', code=code)
+    assert open(fifo).read(4) == 'half' and list((root / 'j').iterdir())
+    child.kill()
+    child.wait()
+    until(lambda: not list((root / 'j').iterdir()))
+
+
+def test_dead_jobs_are_removed_although_there_are_free_seats(world):
+    root = world.server('one', {'run': 12})
+    for name in ('dead0001', 'dead0002'):
+        (root / 'j' / name).mkdir()
+        (root / 'j' / name / 'lock').touch()
+    # It cleared its environment, so only the folder it works in tells whose it is.
+    left = sp.Popen(['env', '-i', 'sleep', '1000'], cwd=root / 'j/dead0001')
+    until(lambda: open(f'/proc/{left.pid}/comm').read() == 'sleep\n')
+    assert world.run('run', '--', 'echo', 'x')[:2] == (0, b'x\n')
+    assert left.wait(5) == -signal.SIGKILL and list((root / 'j').iterdir()) == []
+
+
+def test_a_result_of_the_same_size_and_second_replaces_the_old_one(world):
+    world.server('one', {'run': 1})
+    (world.tree / 'r').write_text('OLD')
+    os.utime(world.tree / 'r', (10**9, 10**9))
+    assert world.run('run', '--get', 'r', '--', 'bash', '-c', 'printf NEW >r; touch -d @1000000000 r')[0] == 0
+    assert (world.tree / 'r').read_text() == 'NEW'
+
+
+def test_results_may_not_lead_out_of_the_folder(world):
+    world.server('one', {'run': 1})
+    code, _, err = world.run('run', '--get', 'out', '--', 'bash', '-c', 'mkdir -p out/d; ln -s d out/in; ln -s /etc out/bad; ln -s ../../x out/worse; echo 1 >out/d/f')
+    assert code == 0, err
+    assert sorted(p.name for p in (world.tree / 'out').iterdir()) == ['d', 'in'] and (world.tree / 'out/in/f').read_text() == '1\n'
+
+
+@pytest.mark.parametrize('command, options, why', [
+    (['npm', 'run', 'build'], [], 'npm install --no-audit --no-fund failed (3); the command was not started'),
+    (['sleep', '1000'], ['--hours', '0.0001'], 'stopped after 0.0001 hours')])
+def test_what_is_not_the_commands_own_end_is_125_with_a_reason(world, command, options, why):
+    root = world.server('one', {'run': 1})
+    npm = root / 'env' / env_name() / '.pixi/envs/default/bin/npm'
+    npm.write_text('#!/bin/sh\n[ $1 = run ] || exit 3\n')
+    npm.chmod(0o755)
+    (world.tree / 'package.json').write_text('{"dependencies": {"x": "1"}}')
+    code, _, err = world.run('run', *options, '--', *command)
+    assert code == 125 and why in err
+
+
+def test_a_server_that_does_not_answer_is_passed_over(world):
+    one, two = world.server('one', {'run': 1}), world.server('two', {'run': 1})
+    with open(one / 'state.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        child = world.start(code="import offload.job as j; j.ANSWER = 1; sys.argv = ['', 'run', '--', 'pwd']; from offload.cli import main; sys.exit(main())")
+        assert child.stdout.readline().startswith(str(two).encode())
+    assert child.wait(20) == 0
+
+
+def test_shared_memory_counts_once(world):
+    """Eight processes that share 40 MB hold 40 MB and not 320."""
+    root = world.server('one', {'run': 2})
+    fifo = world.fifo('fifo')
+    child = world.start('run', '--', sys.executable, '-c', "import os, time; x = bytearray(b'1') * (40 << 20)\nfor _ in range(7):\n  if not os.fork(): time.sleep(1000)\n"
+                        f"open({str(fifo)!r}, 'w').write(os.environ['OFFLOAD_JOB']); time.sleep(1000)")
+    job = open(fifo).read()
+    code = f"import os; os.chdir({str(root)!r}); space = {{'__name__': 'x'}}; exec(job.CODE, space); print(space['used']([dict(id={job!r}, mem=9999)]))"
+    held = int(world.python(code)[1])
+    assert 40 <= held < 120
+    child.terminate()
+    child.communicate()

@@ -18,7 +18,7 @@ def admit(server, req, disk_free, mem_total, mem_avail, running, ahead):
     if kinds.count(req['kind']) >= cap:
         return 'wait', f"all {cap} '{req['kind']}' seats are taken"
     # Someone ahead whose own kind still has a seat is waiting for memory; do not take it from under them.
-    if any(kinds.count(kind) < server['jobs'][kind] for kind in ahead):
+    if any(kinds.count(kind) < server['jobs'].get(kind, 0) for kind in ahead):
         return 'wait', 'an earlier job goes first'
     left = mem_avail - sum(mem for _, mem in running) - server['keep']
     if left < req['mem']:

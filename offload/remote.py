@@ -1,13 +1,14 @@
 """Runs on the server, one process per job, over one SSH channel. Its stdin is the job's lease: when the sender goes
 away the channel closes, and this process stops the job and removes its folder.
 
-Sent after rules.py in the same source text. The working directory is the server's offload folder.
+Sent after rules.py and pack.py in the same source text. The working directory is the server's offload folder.
 """
 import base64
 import contextlib
 import ctypes
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -46,8 +47,8 @@ class Lease:
     def __init__(self):
         self.last = time.monotonic()
         self.deadline = None
-        self.partial = bytearray()
-        self.inbox = []
+        self.partial, self.raw = bytearray(), 0
+        self.inbox = []   # messages, and the bytes of files between them
 
     def wait(self, seconds, *wake):
         """Sleep until something happens. Raises SystemExit when the sender is gone."""
@@ -61,11 +62,7 @@ class Lease:
             if not data:
                 raise SystemExit(130)
             self.last = time.monotonic()
-            self.partial += data
-            if b'\n' in data:
-                *lines, rest = bytes(self.partial).split(b'\n')
-                self.partial = bytearray(rest)
-                self.inbox += [json.loads(line) for line in lines if line != b'.']
+            self.feed(data)
         elif time.monotonic() - self.last >= SILENT:
             note('no sign of the sender for', SILENT, 'seconds')
             raise SystemExit(130)
@@ -73,10 +70,62 @@ class Lease:
             if stream in ready:
                 stream.recv(4096)
 
+    def feed(self, data):
+        """Lines: a dot (alive), a JSON object, or a number: that many bytes follow; 0 ends the files."""
+        self.partial += data
+        while self.partial:
+            if self.raw:
+                self.inbox.append(bytes(self.partial[:self.raw]))
+                del self.partial[:self.raw]
+                self.raw -= len(self.inbox[-1])
+                continue
+            line, end, rest = self.partial.partition(b'\n')
+            if not end:
+                return
+            self.partial = rest
+            if line != b'.':
+                item = json.loads(line)
+                if item == 0:
+                    self.inbox.append(b'')
+                elif isinstance(item, int):
+                    self.raw = item
+                else:
+                    self.inbox.append(item)
+
     def message(self):
         while not self.inbox:
             self.wait(SILENT)
         return self.inbox.pop(0)
+
+
+class Arriving:
+    """The bytes of files on the lease, as a file."""
+
+    def __init__(self, lease):
+        self.lease, self.buffer, self.ended = lease, io.BytesIO(), False
+
+    def read(self, size):
+        while not (data := self.buffer.read(size)) and not self.ended:
+            piece = self.lease.message()
+            self.buffer, self.ended = io.BytesIO(piece), piece == b''
+        return data
+
+
+class Leaving:
+    """Standard output as a file that notices when the sender goes away."""
+
+    def __init__(self, lease):
+        self.lease = lease
+        os.set_blocking(1, False)
+
+    def write(self, data):
+        left = memoryview(data)
+        while left:
+            if not select.select([], [1], [], 1)[1]:
+                self.lease.wait(0)
+                continue
+            left = left[os.write(1, left):]
+        return len(data)
 
 
 @contextlib.contextmanager
@@ -152,23 +201,23 @@ def used(running):
     held = dict.fromkeys((r['id'] for r in running), 0)
     for pid, job in marked():
         if job in held:
-            with contextlib.suppress(OSError, ValueError):
-                status = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines())
-                held[job] += sum(int(status.get(k, '0').split()[0]) for k in ('RssAnon', 'RssShmem')) >> 10
-    return sum(min(r['mem'], held[r['id']]) for r in running)
+            with contextlib.suppress(OSError, ValueError):   # shared pages count once: Pss
+                size = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/smaps_rollup').read_text().splitlines()[1:])
+                held[job] += sum(int(size[k].split()[0]) for k in ('Pss_Anon', 'Pss_Shmem')) / 1024
+    return int(sum(min(r['mem'], held[r['id']]) for r in running))
 
 
 def marked():
-    """(pid, job) of every process that carries a job's mark, wherever it was re-parented to."""
+    """(pid, job) of every process of a job, wherever it was re-parented to: it carries the job's mark, or works in the
+    job's folder in case it has cleared its environment."""
+    mine = os.fsencode(JOBS) + b'/'
     for proc in Path('/proc').iterdir():
         if proc.name.isdigit():
-            try:
-                for item in (proc / 'environ').read_bytes().split(b'\0'):
-                    if item.startswith(b'OFFLOAD_JOB='):
-                        yield int(proc.name), item[12:].decode()
-                        break
-            except OSError:
-                pass
+            with contextlib.suppress(OSError):
+                marks = [item[12:] for item in (proc / 'environ').read_bytes().split(b'\0') if item.startswith(b'OFFLOAD_JOB=')]
+                cwd = os.readlink(os.fsencode(proc / 'cwd'))
+                if marks or cwd.startswith(mine):
+                    yield int(proc.name), os.fsdecode(marks[0] if marks else cwd[len(mine):].split(b'/')[0])
 
 
 def disk():
@@ -194,7 +243,17 @@ def seat(req, lease):
             lock = hold(ticket)
         while True:
             with state():
+                dead = jobs(given_up)[1]
+            for job, old in dead:   # first of all: what they left holds memory and disk
+                sweep(job, lease.wait)
+                old.close()
+                given_up.add(job)
+            with state():
                 running, dead = jobs(given_up)
+                for _, old in dead:
+                    old.close()
+                if dead:
+                    continue
                 ahead = waiting(last + 1)
                 verdict, why = 'reject', missing(req)
                 if not why:
@@ -207,19 +266,12 @@ def seat(req, lease):
                     # Keep room for test sockets under TMPDIR (107 bytes on Linux).
                     job = Path(tempfile.mkdtemp(prefix='', dir=JOBS))
                     held = hold(job / 'lock')
-                    keep = {k: req.get(k) for k in ('kind', 'mem', 'env', 'omp', 'git', 'what')}
+                    keep = {k: req.get(k) for k in ('kind', 'mem', 'env', 'omp', 'what')}
                     (job / 'job.json').write_text(json.dumps(keep))
                     return job, held
-            for job, old in dead:
-                sweep(job, lease.wait)
-                old.close()
-                given_up.add(job)
             if verdict == 'reject':
                 say(state='reject', why=why)
                 return None
-            if dead:
-                lease.wait(0)
-                continue
             if why.partition(':')[0] != told:
                 told = why.partition(':')[0]
                 say(state='wait', why=why)
@@ -243,12 +295,6 @@ def sweep(job, pause=time.sleep):
 def clean(job):
     """Remove a job folder; what identifies it goes last, so an interrupted removal is finished by the next job."""
     try:
-        info = json.loads((job / 'job.json').read_text())
-    except (OSError, ValueError):
-        info = {}
-    try:
-        if info.get('git'):
-            drop_refs(info, job)
         # Tests can leave read-only trees. GNU chmod -R does not follow nested links.
         subprocess.run(['chmod', '-R', 'u+rwX', '--', job], check=True)
         for path in sorted(job.iterdir(), key=lambda p: ('job.json', 'lock').index(p.name) if p.name in ('job.json', 'lock') else -1):
@@ -259,35 +305,6 @@ def clean(job):
         job.rmdir()
     except (OSError, subprocess.CalledProcessError) as error:
         note('could not remove', job, error)
-
-
-def git(repo, *args, **kwargs):
-    tool = ROOT / 'env' / kwargs.pop('env') / '.pixi/envs/default/bin/git'
-    return subprocess.run([tool, *args], cwd=repo, check=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, **kwargs).stdout.decode(errors='surrogateescape')
-
-
-def drop_refs(info, job):
-    for key in info['git']:
-        repo = CACHE / 'git' / key
-        if not (repo / 'HEAD').is_file():
-            continue   # stopped before it was made
-        for ref in git(repo, 'for-each-ref', '--format=%(refname)', f'refs/offload/{job.name}/', env=info['env']).split():
-            git(repo, 'update-ref', '-d', ref, env=info['env'])
-
-
-def checkout(job, env, repo):
-    """Give the copied tree its history, HEAD and index, so that git status, diff and log answer as they did at home."""
-    tree = job / repo['path']
-    git(tree, 'init', '-q', env=env)
-    (tree / '.git/objects/info/alternates').write_text(f"{CACHE / 'git' / repo['key']}/objects\n")
-    for name, commit in repo['refs'].items():
-        git(tree, 'update-ref', name, commit, env=env)
-    if repo['branch']:
-        git(tree, 'symbolic-ref', 'HEAD', repo['branch'], env=env)
-    else:
-        git(tree, 'update-ref', '--no-deref', 'HEAD', repo['head'], env=env)
-    git(tree, 'read-tree', repo['index'], env=env)
-    git(tree, 'status', '--porcelain', env=env)  # refreshes the index's file times
 
 
 def environment(job, req):
@@ -359,11 +376,6 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
                 while child.poll() is None:
                     reap_adopted(child.pid)
                     lease.wait(SILENT, reader)
-                    if any('stop' in message for message in lease.inbox):   # the sender has seen enough
-                        return 143
-            except TimeLimit:
-                note('time limit reached')
-                return 124
             finally:
                 signal.set_wakeup_fd(old_fd)
                 signal.signal(signal.SIGCHLD, handler)
@@ -387,22 +399,17 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
 
 
 def execute(job, req, go, lease):
+    """The command's exit code. Raises when that is not what ended it."""
     cwd = job / go['cwd']
     if not cwd.resolve().is_relative_to(job):
         raise ValueError('unsafe working directory')
-    for folder in (cwd, *(job / f for f in go['folders'])):
-        folder.mkdir(parents=True, exist_ok=True)
+    cwd.mkdir(parents=True, exist_ok=True)
     env = environment(job, req)
     env.update(go.get('env', {}))
-    env['PATH'] = f"{job}/bin:{env['PATH']}"
     for name, text in go.get('files', {}).items():
         path = job / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        if name.startswith('bin/'):
-            path.chmod(0o700)
-    for repo in go.get('git', ()):
-        checkout(job, req['env'], repo)
     lease.deadline = time.monotonic() + go['limit']
     argv = go['argv']
     if go.get('install') and (cwd / 'package.json').is_file():
@@ -415,75 +422,13 @@ def execute(job, req, go, lease):
             install = ['bun', 'install'] + (['--frozen-lockfile'] if locked else [])
         if locked or any(package.get(k) for k in ('dependencies', 'devDependencies', 'optionalDependencies', 'workspaces')):
             if code := run(install, cwd, env, lease, stdout=sys.stderr):
-                return code
+                raise ValueError(f"{' '.join(install)} failed ({code}); the command was not started")
     # subprocess looks a bare name up in our own PATH, not in the job's.
     program = shutil.which(argv[0], path=env['PATH']) if '/' not in argv[0] else argv[0]
     with tempfile.TemporaryFile(dir=job) as stdin:
         stdin.write(base64.b64decode(go.get('stdin', '')))
         stdin.seek(0)
         return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin)
-
-
-def made(top, since, env):
-    """Files below this folder that are new, by path. None when they are too many to bring back. In a Git tree what Git
-    ignores is left out, elsewhere caches that say they are."""
-    found, size = [], 0
-    for folder, inner, files in os.walk(top):
-        if '.git' in inner or '.git' in files:
-            inner.clear()
-            try:
-                files = git(folder, 'ls-files', '-z', '--others', '--modified', '--exclude-standard', env=env).split('\0')[:-1]
-                ignored = git(folder, 'ls-files', '-z', '--others', '--ignored', '--directory', '--exclude-standard', env=env).split('\0')[:-1]
-                ignored = [n for n in ignored if Path(folder, n).lstat().st_ctime_ns > since]
-                if ignored:
-                    note('ignored by Git and not brought back from', folder + ':', *ignored[:20])
-            except subprocess.CalledProcessError:
-                note('not a working Git tree, nothing is brought back from it:', folder)
-                continue
-        elif 'CACHEDIR.TAG' in files:
-            inner.clear()
-            continue
-        for name in files:
-            path = Path(folder, name)
-            if not os.path.lexists(path):
-                continue   # deleted, which `--modified` lists too
-            stat = path.lstat()
-            if stat.st_ctime_ns > since and path.is_file() and not path.is_symlink():
-                found.append(path)
-                size += stat.st_size
-                if len(found) > 5000 or size > 200 << 20:
-                    return None
-    return found
-
-
-def homeward(job, paths):
-    """Text written here names files by their path here; put the sender's paths back."""
-    here = f'{job}/fs/'.encode()
-    for path in paths:
-        data = path.read_bytes()
-        if here in data:
-            with contextlib.suppress(UnicodeDecodeError):
-                data.decode()
-                path.write_bytes(data.replace(here, b'/'))
-
-
-def results(job, req, go):
-    """After the command: what it left to bring back. Trouble here does not change the command's exit code."""
-    if go.get('homeward'):
-        homeward(job, [p for p in (job / go['homeward']).rglob('*') if p.is_file() and not p.is_symlink()])
-    records = {'records': sorted(p.name for p in (job / go['homeward']).glob('*.jsonl'))} if go.get('homeward') else {}
-    if not go.get('back'):
-        return records
-    try:
-        new = made(job / go['back'], (job / 'start').stat().st_ctime_ns, req['env'])
-        homeward(job, new or [])
-        lost = sorted(p.name for p in (job / 'home').iterdir() if not p.name.startswith('.'))
-        if lost:
-            note('written to the home folder there and not brought back:', *lost[:20])
-        return {**records, 'made': new and [str(p.relative_to(job / go['back'])) for p in new]}
-    except OSError as error:
-        note(error)
-        return {**records, 'made': None}
 
 
 def job_main(req):
@@ -494,26 +439,29 @@ def job_main(req):
     job, held = found
     kept = False
     try:
-        for key in req['git']:  # again is harmless
-            (CACHE / 'git').mkdir(exist_ok=True)
-            git(CACHE / 'git', 'init', '-q', '--bare', key, env=req['env'])
         say(state='seat', job=job.name, dir=str(job))
+        if req['files']:
+            try:
+                unpack(Arriving(lease), job / 'src', trust=True)
+            except (OSError, EOFError, tarfile.TarError) as error:
+                say(state='reject', why=f'copying failed: {error}')
+                return 0
+            say(state='files')
         go = lease.message()
-        end = {}
         (job / 'start').touch()
+        end = {}
         try:
-            code = execute(job, req, go, lease)
-            end = results(job, req, go)
+            end['code'] = execute(job, req, go, lease)
         except TimeLimit:
-            code = 124
+            end['why'] = f"stopped after {go['limit'] / 3600:g} hours; --hours allows more"
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            note(error)
-            code = 125
+            end['why'] = str(error)
         lease.deadline = None
-        os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps({**end, 'code': code}).encode() + b'\n')
-        if go.get('fetch'):
-            while 'done' not in lease.message():
-                pass   # a stop that came when the command had just ended
+        top, names = job / go['cwd'], go['fetch']
+        end['missing'] = [n for n in names if not os.path.lexists(top / n)]
+        os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps(end).encode() + b'\n')
+        if names:
+            pack(Leaving(lease), top, below(top, [n for n in names if n not in end['missing']]))
         if go.get('keep'):
             kept = True
             place = ROOT / 'kept' / job.name
@@ -536,7 +484,9 @@ def retire(kind, current):
         for _, lock in dead:
             lock.close()
         used = {current, *(r[kind] for r in running)}
-        old = [p for p in (ROOT / kind).iterdir() if re.fullmatch(pattern, p.name) and p.name not in used and not p.is_symlink()]
+        # One without its mark may be another prepare at work.
+        old = [p for p in (ROOT / kind).iterdir() if re.fullmatch(pattern, p.name) and p.name not in used and not p.is_symlink()
+               and any((p / mark).exists() for mark in ('ready.json', 'ready'))]
         for path in old:  # jobs that ask for it from now on are refused
             for mark in ('ready.json', 'ready'):
                 (path / mark).unlink(missing_ok=True)
@@ -557,7 +507,7 @@ def ready_main(req):
     with state():
         job = Path(tempfile.mkdtemp(prefix='', dir=JOBS))
         held = hold(job / 'lock')
-        (job / 'job.json').write_text(json.dumps(dict(kind='check', mem=0, env=req['env'], omp=None, git=[], what='check')))
+        (job / 'job.json').write_text(json.dumps(dict(kind='check', mem=0, env=req['env'], omp=None, what='check')))
     try:
         variables, failed = environment(job, req), []
         for name, line in req['checks'].items():

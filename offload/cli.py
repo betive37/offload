@@ -64,12 +64,20 @@ def run(args):
         raise ValueError(f'Git knows no files in {root}')
     kind = 'cargo' if argv[0] == 'cargo' else 'run'
     job = Job(kind, ns.mem or MEMORY[kind], argv[0], argv, str(Path('src') / cwd.relative_to(root)))
-    job.trees = [(root, files, 'src')]
+    job.tree = root, [os.fsdecode(f) for f in files]
+    key = tree.holds(tree.keys())
+    if any(key(os.fsencode(word)) for word in argv):
+        raise ValueError("the command holds one of this account's keys; nothing was sent")
+
+    def check(name, data):
+        if key(data):
+            raise ValueError(f"{name} holds one of this account's keys; nothing was run. Let Git ignore it, or take the key out")
+    job.check = check
     job.size = tree.size(root, files)
     job.limit, job.keep = ns.hours * 3600, ns.keep
     job.install = argv[0] in ('npm', 'bun') and argv[1:2] not in (['ci'], ['install'], ['i'])
     if ns.get:
-        job.fetch = [(job.cwd, [os.fsencode(p) for p in ns.get], cwd)]
+        job.fetch, job.into = ns.get, cwd
     elif 'build' in argv:
         note('build outputs are not copied back; name them with --get')
     return send(job, ns.arch, ns.server)

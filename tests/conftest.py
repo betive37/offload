@@ -1,8 +1,7 @@
-"""A pretend server: the real supervisor and the real rsync, behind a stand-in for ssh, in a temporary folder."""
+"""A pretend server: the real supervisor, behind a stand-in for ssh, in a temporary folder."""
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess as sp
 import sys
 import time
@@ -16,10 +15,9 @@ from offload.config import env_name  # noqa: E402
 FAKE_SSH = '''#!/bin/bash
 # fake-ssh <options> <address> <command...>: the address names a login folder beside this file; "down" does not answer
 while [[ $1 == -* ]]; do
-  [[ $1 == -R ]] && port=${2##*:} && shift
+  [[ $1 == -R ]] && shift && echo "Allocated port ${1##*:} for remote forward to 127.0.0.1:${1##*:}" >&2
   shift
 done
-[ -z "$port" ] || echo "Allocated port $port for remote forward to 127.0.0.1:$port" >&2
 [ "$1" != down ] || exit 255
 cd "$(dirname "$0")/$1" || exit 255
 shift
@@ -75,8 +73,6 @@ class World:
     def tools(self, root, env, ready=True):
         tools = root / 'env' / env / '.pixi/envs/default/bin'
         tools.mkdir(parents=True)
-        for program in ('git', 'git-receive-pack', 'rsync'):
-            (tools / program).symlink_to(shutil.which(program))
         (tools / 'python3').symlink_to(sys.executable)
         (root / 'env' / env / 'env.json').write_text(json.dumps({'PATH': f'{tools}:/usr/bin:/bin'}))
         if ready:

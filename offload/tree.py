@@ -1,6 +1,8 @@
-"""Which files of a Git working tree travel."""
+"""Which files of a Git working tree travel, and the values that never do."""
+import contextlib
 import os
 from pathlib import Path
+import re
 import subprocess as sp
 
 
@@ -19,7 +21,7 @@ def manifest(root):
     # Git owns selection. Never turn a missing index or a failed invocation into a recursive filesystem copy.
     if checkout(root) is None:
         raise ValueError(f'not a Git working tree: {root}')
-    git = ['/usr/bin/git', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.']
+    git = ['git', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.']
     for entry in sorted(set(sp.check_output(git, cwd=root, env=git_env()).split(b'\0'))):
         if not entry or entry.endswith(b'/'):
             continue
@@ -37,4 +39,27 @@ def manifest(root):
 
 
 def size(root, files):
-    return sum(os.lstat(os.path.join(os.fsencode(root), name)).st_size for name in files)
+    total = 0
+    for name in files:
+        with contextlib.suppress(FileNotFoundError):
+            total += os.lstat(os.path.join(os.fsencode(root), name)).st_size
+    return total
+
+
+def keys():
+    """Key and password values from this account's own settings. Only exact values are looked for."""
+    words, dev = set(), Path.home() / 'dev'
+    for path in (*dev.glob('*/.env'), *dev.glob('*/*/.env'), *dev.glob('*/*/*/.env'), Path.home() / '.omp19/agent/models.yml'):
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        for name, value in re.findall(r'^[ \t#-]*(?:export )?(\w+)[ \t]*[=:][ \t]*["\']?([^\s"\']{16,})', text, re.M):
+            if re.search('KEY|SECRET|TOKEN|PASS', name.upper()) or re.search('://[^/]*@', value):
+                words.add(value.encode())
+    return words
+
+
+def holds(words):
+    """A test for data: does it contain one of these values?"""
+    return re.compile(b'|'.join(re.escape(w) for w in sorted(words))).search if words else lambda _: None

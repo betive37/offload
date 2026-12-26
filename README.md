@@ -9,7 +9,7 @@ offload run --mem 8 --hours 3 -- pytest   # reserve more memory, allow more time
 offload servers                           # what is running where
 ```
 
-The copy holds what Git tracks or would add. Ignored files (`.env`, `.venv`, `node_modules`) stay here; npm and bun install from the lock file first. The exit code is the command's own; 125 means that offload itself failed, and it says why.
+The copy holds what Git tracks or would add. Ignored files (`.env`, `.venv`, `node_modules`) stay here, and nothing is run when a file to be sent or the command contains one of this account's own keys; npm and bun install from the lock file first. The exit code is the command's own; 125 means that offload itself failed, and it says why.
 
 ## Add a server
 
@@ -28,8 +28,8 @@ When the sender ends, is killed or loses its connection, the server stops the jo
 
 `offload omp -- -p ...` runs a one-shot `omp` on a server when its arguments allow that, and here otherwise; it says why on stderr. The logins stay here: `offload gateway start` runs omp's own login gateway on this machine's loopback, and the server reaches it through the SSH connection of the running job, with a pass that only allows model requests.
 
-A run with reading tools takes along the Git trees and the `~/dev/scratch/<name>` or `~/dev/reports/<name>` folders its task names, and single files of `~/.dori/briefs`. Nothing Git ignores is sent, and nothing at all when a file or the history to be sent contains one of this account's own keys. The run reports every tool call before it happens: the first one that reaches for something that was not sent, or that starts a program that only works here (`ssh`, `systemctl`, ...), ends the run there and starts it again here. New and changed files come back, except into places that changed here meanwhile.
+Only the program runs there. When the run has tools (read, grep, glob, find, bash), each call comes back through the same connection to a helper process here (`offload/tools.py`), which does it on this machine and returns the result, with the values of this account's own keys blanked. So the run sees exactly the files, services and logins it would see here, and no file is chosen or copied. When the run ends or the connection breaks, everything its commands left running is stopped; a broken run starts again here, from the beginning.
 
 ## Develop
 
-`pytest tests` needs no server: it uses the real supervisor behind a stand-in for ssh. `./install` puts the committed state into `~/.local/opt/offload` and links `~/.local/bin/offload` to it.
+`pytest tests` needs no server: it uses the real supervisor and the real tool helper behind stand-ins for ssh and omp. `./install` puts the committed state into `~/.local/opt/offload` and links `~/.local/bin/offload` to it.
