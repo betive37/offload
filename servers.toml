@@ -4,4 +4,4 @@
 #   keep_gb  memory left alone; disk_gb: free disk left alone
 # After adding a line: offload prepare <name>
 [servers]
-chopin16 = { ssh = "jaehyun@chopin16", dir = "test/offload", arch = "x86_64", jobs = { cargo = 4, run = 12, omp = 24 }, keep_gb = 6, disk_gb = 15 }
+chopin16 = { ssh = "jaehyun@chopin16", dir = "test/offload", arch = "x86_64", jobs = { cargo = 4, run = 12, omp = 40 }, keep_gb = 6, disk_gb = 15 }

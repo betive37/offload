@@ -76,3 +76,6 @@ def test_the_folder_of_a_killed_run_is_removed_and_a_live_one_kept(copy):
     assert len(list(share.iterdir())) == 1
     live.communicate('x\n', timeout=30)
     assert list(share.iterdir()) == []
+    (share / 'offload-backup').mkdir()   # somebody else's
+    (share / 'offload-helper').touch()
+    assert agy(copy, 'agy-run', 'task', copy / 'work', 'true').wait(30) == 0 and len(list(share.iterdir())) == 2
