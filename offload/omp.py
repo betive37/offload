@@ -3,12 +3,15 @@
 The server's omp sends its model requests back through an SSH tunnel to the gateway here (login.py), and its tool calls
 to a helper process here (tools.py). A run that does not fit goes on exactly as before, on this machine.
 """
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import signal
 import subprocess as sp
 import sys
 import tempfile
@@ -19,6 +22,7 @@ from . import login, tree
 from .config import MEMORY, SSH, servers
 from .job import Job, Lost, Unavailable, note, send
 from .prepare import prepare_omp
+from .tools import adopt, children
 
 LOCAL = Path.home() / '.local/opt/omp-current/omp'
 WRAPPER = Path.home() / '.local/opt/omp-run/omp'
@@ -90,10 +94,9 @@ def add(options, text):
 
 def plan(argv, stdin):
     """(job, where its tools work or None), or Stay."""
+    if any(key in text for text in (stdin, *map(os.fsencode, argv)) for key in tree.keys('.', *filter(os.path.isdir, (word.removeprefix('--cwd=') for word in argv)))):
+        raise Stay("its text holds one of this account's keys")   # before anything that quotes the arguments
     options, messages = parse(argv)
-    key = tree.holds(tree.keys())
-    if any(key(text) for text in (stdin, *map(os.fsencode, argv))):
-        raise Stay("its text holds one of this account's keys")
     job = Job('omp', MEMORY['omp'], f"omp {options['--model']}", [], 'out')
     job.omp, job.limit, job.stdin = local_version(), 24 * 3600, stdin
     cwd = os.path.abspath(options.pop('--cwd', '.'))
@@ -114,6 +117,12 @@ def plan(argv, stdin):
     return job, cwd
 
 
+def give_up(channel):
+    """Let go of the job on the server: a part of the run that is here has ended."""
+    with contextlib.suppress(OSError):
+        channel.child.stdin.close()
+
+
 class Tools:
     """The helper that runs the tool calls. It ends with this process, however that ends, and ends what it started."""
 
@@ -123,16 +132,29 @@ class Tools:
         bus = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'bus')
         scope = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=batch-omp.slice', '--'] if bus.exists() else []
         self.child = sp.Popen([*scope, sys.executable, '-I', HERE / 'tools.py'], env={**os.environ, 'XDG_RUNTIME_DIR': str(bus.parent)}, stdin=sp.PIPE, stdout=sp.PIPE, start_new_session=True)
-        setup = dict(cwd=cwd, model=model, word=self.word, keys=[k.decode() for k in tree.keys()])
+        setup = dict(cwd=cwd, model=model, word=self.word, keys=[os.fsdecode(k) for k in tree.keys(cwd)])
         self.child.stdin.write(json.dumps(setup).encode() + b'\n')
         self.child.stdin.flush()
-        self.port = int(self.child.stdout.readline())
+        port, self.folder = self.child.stdout.readline().decode().split(maxsplit=1)
+        self.port, self.closing = int(port), False
+
+    def watch(self, channel):
+        self.child.wait()
+        if not self.closing:
+            give_up(channel)
 
     def close(self):
-        """Returns how many commands were run."""
-        self.child.stdin.close()
+        """Returns how many commands were run. Call it when no other child of this process is left."""
+        self.closing = True
+        with contextlib.suppress(BrokenPipeError):
+            self.child.stdin.close()
         ran = self.child.stdout.read()
-        self.child.wait()
+        if self.child.wait():   # it was killed: what it had started has come to us
+            while kids := children():
+                for pid in kids:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            shutil.rmtree(self.folder.strip(), ignore_errors=True)
         return int(ran or 1)
 
 
@@ -156,7 +178,7 @@ class Tunnel:
     def watch(self, channel):
         self.child.stderr.read()   # to its end
         if not self.closing:
-            channel.child.stdin.close()   # without the way back the run is lost: give it up
+            give_up(channel)
 
     def close(self):
         self.closing = True
@@ -194,12 +216,15 @@ def main(argv):
             go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.there[login.GATEWAY])}
             go['env'] = {'PI_NATIVES_DIR': f'{folder}/../../omp/{job.omp}/natives'}
             if tools:
+                threading.Thread(target=tools.watch, args=(channel,), daemon=True).start()
                 go['files']['remote.ts'] = (HERE / 'remote.ts').read_text()
                 go['env'] |= {'OFFLOAD_TOOLS': f'{tunnel.there[tools.port]} {tools.word}', 'OFFLOAD_CWD': cwd}
         job.before = before
 
         def run():
             code = send(job, tell=False)
+            if tools and tools.child.poll() is not None:
+                raise Lost('the helper for its tools ended early')
             if code == 137:
                 raise Lost('omp was killed there')
             if job.sink:
@@ -207,6 +232,7 @@ def main(argv):
                 sys.stdout.buffer.flush()
             return code
         try:
+            adopt(bool(cwd))
             tools = Tools(cwd, parse(argv)[0]['--model']) if cwd else None
             return run()
         except Unavailable as error:
@@ -217,6 +243,8 @@ def main(argv):
         # In JSON mode a lost run may have printed events. The run here prints its own after them, as when omp tries
         # again by itself; readers take the last answer.
         note(f'runs here: {error or repr(error)}')
+        if tunnel:
+            tunnel, _ = None, tunnel.close()
         if tools:
             ran, tools = tools.close(), None   # before the run here begins
             if ran:
@@ -224,10 +252,11 @@ def main(argv):
                 add(options, AGAIN)
                 argv = words(options, messages)
     finally:
-        if tools:
-            tools.close()
         if tunnel:
             tunnel.close()
+        if tools:
+            tools.close()
+        adopt(False)   # not for the omp that takes our place below
     back = tempfile.TemporaryFile()
     back.write(stdin)
     back.seek(0)

@@ -59,11 +59,11 @@ def test_the_channel_of_an_agy_run(copy):
     out, err = child.communicate(timeout=30)
     work = copy / 'work'
     assert out.splitlines() == [f'SENT {work}|{work}/sub|run -- pytest -q', '5', 'LOCAL x.py', '125']
-    assert 'not a workspace' in err and list((copy / '.local/bin').iterdir()) == []
+    assert 'not a workspace' in err and list((copy / '.local/bin/offload-agy').iterdir()) == []
 
 
 def test_the_folder_of_a_killed_run_is_removed_and_a_live_one_kept(copy):
-    share = copy / '.local/bin'
+    share = copy / '.local/bin/offload-agy'
     killed = agy(copy, 'agy-run', 'task', copy / 'work', 'sleep 1000 & echo $!; wait', start_new_session=True)
     sleeper = int(killed.stdout.readline())
     live = agy(copy, 'agy-run', 'task', copy / 'work', 'echo ready; read x', stdin=sp.PIPE)
@@ -76,6 +76,5 @@ def test_the_folder_of_a_killed_run_is_removed_and_a_live_one_kept(copy):
     assert len(list(share.iterdir())) == 1
     live.communicate('x\n', timeout=30)
     assert list(share.iterdir()) == []
-    (share / 'offload-backup').mkdir()   # somebody else's
-    (share / 'offload-helper').touch()
-    assert agy(copy, 'agy-run', 'task', copy / 'work', 'true').wait(30) == 0 and len(list(share.iterdir())) == 2
+    (share.parent / 'offload-agy-backup').mkdir()   # somebody else's
+    assert agy(copy, 'agy-run', 'task', copy / 'work', 'true').wait(30) == 0 and (share.parent / 'offload-agy-backup').exists()

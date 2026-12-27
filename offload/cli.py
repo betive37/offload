@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import subprocess as sp
 import sys
+import tempfile
+import time
 
 from . import tree
 from .config import MEMORY, servers
@@ -36,8 +38,11 @@ def result_path(text):
 
 
 def run(args):
+    keys = tree.keys('.')
+    if any(key in os.fsencode(word) for word in args for key in keys):   # before anything that quotes them
+        raise ValueError("the command holds one of this account's keys; nothing was sent")
     options = argparse.ArgumentParser(prog='offload run', usage='offload run [options] -- <command>')
-    options.add_argument('--get', action='append', default=[], metavar='PATH', type=result_path, help='bring this file or folder back (repeatable)')
+    options.add_argument('--get', action='append', default=[], metavar='PATH', type=result_path, help='bring this file or folder back, into a new folder below offload-results/ (repeatable)')
     options.add_argument('--mem', type=gigabytes, metavar='GB', help='memory to reserve (cargo 4, other 1.5)')
     options.add_argument('--arch', help='only servers with this CPU (x86_64, aarch64)')
     options.add_argument('--server', help='only this server')
@@ -65,20 +70,29 @@ def run(args):
     kind = 'cargo' if argv[0] == 'cargo' else 'run'
     job = Job(kind, ns.mem or MEMORY[kind], argv[0], argv, str(Path('src') / cwd.relative_to(root)))
     job.tree = root, [os.fsdecode(f) for f in files]
-    key = tree.holds(tree.keys())
-    if any(key(os.fsencode(word)) for word in argv):
-        raise ValueError("the command holds one of this account's keys; nothing was sent")
 
-    def check(name, data):
-        if key(data):
-            raise ValueError(f"{name} holds one of this account's keys; nothing was run. Let Git ignore it, or take the key out")
-    job.check = check
+    def look(name, data):
+        if any(key in data for key in keys):
+            raise ValueError(f"{name or 'the name of a file'} holds one of this account's keys; nothing was run. Let Git ignore it, or take the key out")
+    job.look = look
     job.size = tree.size(root, files)
     job.limit, job.keep = ns.hours * 3600, ns.keep
     job.install = argv[0] in ('npm', 'bun') and argv[1:2] not in (['ci'], ['install'], ['i'])
     if ns.get:
-        job.fetch, job.into = ns.get, cwd
-    elif 'build' in argv:
+        # Always a new folder, which Git ignores: what is here already is never touched.
+        results = cwd / 'offload-results'
+        results.mkdir(exist_ok=True)
+        (results / '.gitignore').write_text('*\n')
+        job.fetch, job.into = ns.get, Path(tempfile.mkdtemp(dir=results, prefix=time.strftime('%m%d-%H%M%S-')))
+        job.into.chmod(0o755)
+        try:
+            return send(job, ns.arch, ns.server)
+        finally:
+            if any(job.into.iterdir()):
+                note(f'results: {job.into.relative_to(cwd)}/')
+            else:
+                job.into.rmdir()
+    if 'build' in argv:
         note('build outputs are not copied back; name them with --get')
     return send(job, ns.arch, ns.server)
 

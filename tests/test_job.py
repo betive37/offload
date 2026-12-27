@@ -38,19 +38,26 @@ def test_unknown_command(world):
     assert world.run('run', '--', 'no-such-program')[0] == 127
 
 
+def results(folder):
+    got, = (p for p in (folder / 'offload-results').iterdir() if p.is_dir())
+    return got
+
+
 def test_results_come_back(world):
     world.server('one', {'run': 1})
     command = 'mkdir -p out/deep; echo 1 >out/deep/a; echo 2 >b; echo 3 >c; exit 3'
     code, _, err = world.run('run', '--get', 'out', '--get', 'b', '--', 'bash', '-c', command, cwd=world.tree / 'sub')
     assert code == 3, err
-    assert (world.tree / 'sub/out/deep/a').read_text() == '1\n' and (world.tree / 'sub/b').read_text() == '2\n'
-    assert not (world.tree / 'sub/c').exists()
+    got = results(world.tree / 'sub')
+    assert (got / 'out/deep/a').read_text() == '1\n' and (got / 'b').read_text() == '2\n' and not (got / 'c').exists()
+    assert f'results: offload-results/{got.name}/' in err and 'offload-results' not in world.git('status', '--porcelain', '-uall')
 
 
 def test_a_missing_result_is_an_error(world):
     world.server('one', {'run': 1})
     code, _, err = world.run('run', '--get', 'nothing', '--', 'true')
-    assert code == 125 and 'no nothing to bring back' in err and 'ended with 0' in err
+    assert code == 125 and 'not brought back: nothing: No such file' in err and 'ended with 0' in err
+    assert [p.name for p in (world.tree / 'offload-results').iterdir()] == ['.gitignore']
 
 
 @pytest.mark.parametrize('path', ['/etc/x', '../x', ''])
@@ -181,7 +188,7 @@ def test_no_server_can_take_it(world, settings, why):
 def test_files_that_come_back_are_readable_by_others(world, monkeypatch):
     world.server('one', {'run': 1})
     world.run('run', '--get', 'out', '--', 'bash', '-c', 'mkdir out; echo x >out/page.html')
-    assert [oct(p.stat().st_mode & 0o555) for p in (world.tree / 'out', world.tree / 'out/page.html')] == ['0o555', '0o444']
+    assert [oct(p.stat().st_mode & 0o755) for p in (results(world.tree) / 'out', results(world.tree) / 'out/page.html')] == ['0o755', '0o644']
 
 
 def test_an_impossible_leftover_holds_nobody_up(world):
@@ -209,7 +216,7 @@ def test_a_job_folder_that_vanishes_is_not_an_error(world):
 
 def test_a_failed_copy_gives_the_seat_back(world):
     root = world.server('one', {'run': 1})
-    code, _, err = world.python("import offload.pack as p; job.CODE = job.CODE.replace('count += 1', 'raise OSError(28, \"No space\")', 2); "
+    code, _, err = world.python("import offload.pack as p; job.CODE = job.CODE.replace('tar.extract(info, top,', 'raise OSError(28, \"No space\"); (', 1); "
                                 "sys.argv = ['', 'run', '--', 'echo', 'x']; from offload.cli import main; sys.exit(main())")
     assert code == 125 and 'nothing was run' in err and 'No space' in err
     assert list((root / 'j').iterdir()) == []
@@ -227,16 +234,22 @@ def test_keep(world):
     assert (kept / 'src/made').exists() and list((root / 'j').iterdir()) == []
 
 
-def test_a_file_or_command_with_a_key_is_not_sent(world, monkeypatch):
+@pytest.mark.parametrize('way', ['file', 'where two pieces meet', 'name', 'link', 'command', 'option', 'bad option'])
+def test_a_key_does_not_leave_with_a_job(world, monkeypatch, way):
     root = world.server('one', {'run': 1})
     monkeypatch.setenv('HOME', str(world.folder))
     (world.folder / 'dev/other').mkdir(parents=True)
-    (world.folder / 'dev/other/.env').write_text('SOME_TOKEN=0123456789abcdefghij')
-    code, _, err = world.run('run', '--', 'echo', 'x=0123456789abcdefghij')
-    assert code == 125 and 'nothing was sent' in err and '0123456789' not in err
-    (world.tree / 'log.txt').write_text('sent 0123456789abcdefghij')
-    code, _, err = world.run('run', '--', 'touch', str(world.folder / 'ran'))
-    assert code == 125 and 'log.txt holds' in err and '0123456789' not in err and not (world.folder / 'ran').exists()
+    (world.folder / 'dev/other/.env').write_text('DB_PASSWORD=ab12cd34ef56')
+    key = 'ab12cd34ef56'
+    args = {'command': ['--', 'touch', f'x={key}'], 'option': ['--get', key, '--', 'true'], 'bad option': ['--mem', key, '--', 'true']}.get(way, ['--', 'touch', str(world.folder / 'ran')])
+    if way == 'link':
+        (world.tree / 'l').symlink_to(f'/x/{key}')
+    elif way == 'name':
+        (world.tree / f'n-{key}.txt').touch()
+    elif way not in ('command', 'option', 'bad option'):
+        (world.tree / 'log.txt').write_text(('x' * ((1 << 20) - 5) if 'pieces' in way else '') + f'sent {key}')
+    code, out, err = world.run('run', *args)
+    assert code == 125 and "one of this account's keys" in err and key not in err + out.decode() and not (world.folder / 'ran').exists()
     until(lambda: not list((root / 'j').iterdir()))
 
 
@@ -265,19 +278,26 @@ def test_dead_jobs_are_removed_although_there_are_free_seats(world):
     assert left.wait(5) == -signal.SIGKILL and list((root / 'j').iterdir()) == []
 
 
-def test_a_result_of_the_same_size_and_second_replaces_the_old_one(world):
+@pytest.mark.parametrize('here', ['file', 'symlink', 'hardlink', 'folder', 'link to a folder', 'nothing'])
+def test_what_is_here_is_never_touched_by_results(world, here):
+    """Also when it is as large and as old as the new one."""
     world.server('one', {'run': 1})
-    (world.tree / 'r').write_text('OLD')
-    os.utime(world.tree / 'r', (10**9, 10**9))
-    assert world.run('run', '--get', 'r', '--', 'bash', '-c', 'printf NEW >r; touch -d @1000000000 r')[0] == 0
-    assert (world.tree / 'r').read_text() == 'NEW'
-
-
-def test_results_may_not_lead_out_of_the_folder(world):
-    world.server('one', {'run': 1})
-    code, _, err = world.run('run', '--get', 'out', '--', 'bash', '-c', 'mkdir -p out/d; ln -s d out/in; ln -s /etc out/bad; ln -s ../../x out/worse; echo 1 >out/d/f')
+    source, out = world.tree / 'source', world.tree / 'out'
+    source.write_text('OLD')
+    (world.tree / 'other').mkdir()
+    if here == 'link to a folder':
+        out.symlink_to('other')
+    elif here != 'nothing':
+        out.mkdir()
+        {'file': lambda p: p.write_text('OLD'), 'symlink': lambda p: p.symlink_to('../source'), 'hardlink': lambda p: p.hardlink_to(source),
+         'folder': lambda p: p.mkdir()}[here](out / 'r')
+        os.utime(source, (10**9, 10**9))
+    def tree():
+        return {str(p): (p.lstat().st_mode, p.lstat().st_mtime_ns, p.is_file() and p.read_text()) for p in world.tree.rglob('*') if '.git' not in p.parts and 'offload-results' not in p.parts}
+    before = tree()
+    code, _, err = world.run('run', '--get', 'out', '--', 'bash', '-c', 'rm -rf out; mkdir out; printf NEW >out/r; touch -d @1000000000 out/r')
     assert code == 0, err
-    assert sorted(p.name for p in (world.tree / 'out').iterdir()) == ['d', 'in'] and (world.tree / 'out/in/f').read_text() == '1\n'
+    assert tree() == before and (results(world.tree) / 'out/r').read_text() == 'NEW'
 
 
 @pytest.mark.parametrize('command, options, why', [

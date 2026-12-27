@@ -89,8 +89,10 @@ def serve(conn, launcher, stop):
 def folder(share):
     """A new folder and the lock that shows its owner lives. Folders of runs that were killed are removed."""
     from .login import locked
+    share /= 'offload-agy'   # nothing else is in there
     with locked('agy'):
-        for old in share.glob('offload-agy-*'):
+        share.mkdir(exist_ok=True)
+        for old in share.iterdir():
             lock = os.open(old, os.O_RDONLY)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -99,7 +101,7 @@ def folder(share):
                 pass
             finally:
                 os.close(lock)
-        new = tempfile.mkdtemp(dir=share, prefix='offload-agy-')
+        new = tempfile.mkdtemp(dir=share)
         lock = os.open(new, os.O_RDONLY)
         fcntl.flock(lock, fcntl.LOCK_EX)
     return new, lock

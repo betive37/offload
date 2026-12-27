@@ -41,7 +41,7 @@ export default function (pi: any) {
 			writeFileSync(root + file.name, Buffer.from(file.data, "base64"));
 			const path = /^[~/]/.test(args.path) ? root + file.name + file.rest : args.path;
 			const result = await new omp.ReadTool(session(root + cwd)).execute("1", { path }, signal);
-			return { ...result, content: result.content.map((c: any) => (c.text ? { ...c, text: plain(c.text) } : c)) };
+			return JSON.parse(plain(JSON.stringify(result)));
 		} catch (error: any) {
 			throw new Error(plain(error.message));
 		} finally {

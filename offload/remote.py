@@ -442,7 +442,7 @@ def job_main(req):
         say(state='seat', job=job.name, dir=str(job))
         if req['files']:
             try:
-                unpack(Arriving(lease), job / 'src', trust=True)
+                unpack(Arriving(lease), job / 'src')
             except (OSError, EOFError, tarfile.TarError) as error:
                 say(state='reject', why=f'copying failed: {error}')
                 return 0
@@ -458,10 +458,9 @@ def job_main(req):
             end['why'] = str(error)
         lease.deadline = None
         top, names = job / go['cwd'], go['fetch']
-        end['missing'] = [n for n in names if not os.path.lexists(top / n)]
         os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps(end).encode() + b'\n')
         if names:
-            pack(Leaving(lease), top, below(top, [n for n in names if n not in end['missing']]))
+            pack(Leaving(lease), top, names, follow=True)
         if go.get('keep'):
             kept = True
             place = ROOT / 'kept' / job.name

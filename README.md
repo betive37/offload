@@ -4,12 +4,12 @@ Runs CPU-heavy jobs on any Linux server reachable over SSH: the same pinned tool
 
 ```
 offload run -- cargo test --locked        # in a copy of this Git working tree, from the same subfolder
-offload run --get dist -- npm run build   # bring dist/ back
+offload run --get dist -- npm run build   # bring dist/ back, into a new folder below offload-results/
 offload run --mem 8 --hours 3 -- pytest   # reserve more memory, allow more time
 offload servers                           # what is running where
 ```
 
-The copy holds what Git tracks or would add. Ignored files (`.env`, `.venv`, `node_modules`) stay here, and nothing is run when a file to be sent or the command contains one of this account's own keys; npm and bun install from the lock file first. The exit code is the command's own; 125 means that offload itself failed, and it says why.
+The copy holds what Git tracks or would add. Ignored files (`.env`, `.venv`, `node_modules`) stay here, and nothing is run when a file to be sent or the command contains one of the keys that `offload/tree.py` collects from this account's settings; npm and bun install from the lock file first. The exit code is the command's own; 125 means that offload itself failed, and it says why.
 
 ## Add a server
 
@@ -28,7 +28,7 @@ When the sender ends, is killed or loses its connection, the server stops the jo
 
 `offload omp -- -p ...` runs a one-shot `omp` on a server when its arguments allow that, and here otherwise; it says why on stderr. The logins stay here: `offload gateway start` runs omp's own login gateway on this machine's loopback, and the server reaches it through the SSH connection of the running job, with a pass that only allows model requests.
 
-Only the program runs there. When the run has tools (read, grep, glob, find, bash), each call comes back through the same connection to a helper process here (`offload/tools.py`), which does it on this machine and returns the result, with the values of this account's own keys blanked. So the run sees exactly the files, services and logins it would see here, and no file is chosen or copied. When the run ends or the connection breaks, everything its commands left running is stopped; a broken run starts again here, from the beginning.
+Only the program runs there. When the run has tools (read, grep, glob, find, bash), each call comes back through the same connection to a helper process here (`offload/tools.py`), which does it on this machine and returns the result, with the values of those keys blanked. So the run sees exactly the files, services and logins it would see here, and no file is chosen or copied. When the run ends or the connection breaks, everything its commands left running is stopped; a broken run starts again here, from the beginning.
 
 ## Develop
 

@@ -114,7 +114,7 @@ class Beat:
         with self.lock:
             channel.write(json.dumps(message).encode())
 
-    def files(self, channel, top, names, check):
+    def files(self, channel, top, names, look):
         """Copy these files into the job; returns when they are all there."""
         beat = self
 
@@ -127,7 +127,8 @@ class Beat:
                 return len(data)
         channel.answer = None
         try:
-            pack(Frames(), top, names, check)
+            for name, why in pack(Frames(), top, names, look):
+                note(f'not copied: {name}: {why}')
             self.send(channel, 0)
         except BrokenPipeError:
             pass   # the reason is in the answer
@@ -221,9 +222,9 @@ class Job:
     def __init__(self, kind, mem, what, argv, cwd):
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
         self.tree = None      # (local folder, [names below it]) to copy to src/
-        self.check = None     # called with (name, data) for each file before it is sent; raises to stop
+        self.look = None      # called with (name, data) for all that is about to be sent; raises to stop
         self.fetch = []       # names below cwd to bring back
-        self.into = None      # local folder for them
+        self.into = None      # local folder for them, where nothing has their names yet
         self.sink = None      # io.BytesIO: where output goes instead of our stdout
         self.limit, self.keep, self.install = 3600, False, False
         self.omp = None       # the omp version it needs
@@ -262,7 +263,7 @@ def send(job, arch=None, server=None, tell=True):
             if request['size'] >= 200:
                 note(f"copying {request['size']} MB; if that is a build folder, ignore it in Git")
             if job.tree:
-                beat.files(channel, *job.tree, job.check)
+                beat.files(channel, *job.tree, job.look)
             if job.before:
                 job.before(channel, target, go)
         except (OSError, ValueError, sp.SubprocessError) as error:
@@ -279,13 +280,13 @@ def send(job, arch=None, server=None, tell=True):
         end = json.loads(output.end)
         why = [end['why']] if 'why' in end else []
         if job.fetch:
-            why += [f'no {name} to bring back' for name in end['missing']]
-            job.into.mkdir(parents=True, exist_ok=True)
+            left = []
             try:
-                _, refused = unpack(Coming(output.buffer, channel.child.stdout), job.into, trust=False)
-                why += [f'{name} leads out of the folder and was not brought back' for name in refused]
+                job.into.mkdir(parents=True, exist_ok=True)
+                left = unpack(Coming(output.buffer, channel.child.stdout), job.into)
             except (OSError, EOFError, tarfile.TarError) as error:
                 why.append(f'bringing results back failed: {error}')
+            why += [f'not brought back: {name}: {reason}' for name, reason in left[:20]] + ['...'] * (len(left) > 20)
         if why:
             if 'code' in end:
                 why.append(f"the command itself ended with {end['code']}")

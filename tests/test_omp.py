@@ -130,12 +130,20 @@ def test_other_runs_stay_here(home, args, why):
     assert (code, out) == (9, 'HERE 1 text\n') and why in err
 
 
-@pytest.mark.parametrize('args, stdin', [(['the key 0123456789abcdefghij!'], b''), (['x'], b'0123456789abcdefghij')])
+@pytest.mark.parametrize('args, stdin', [(['the key 0123456789abcdefghij!'], b''), (['x'], b'0123456789abcdefghij'), (['--other=0123456789abcdefghij'], b''),
+                                         (['--append-system-prompt', '0123456789abcdefghij', 'x'], b''), (['@0123456789abcdefghij'], b'')])
 def test_a_text_with_a_key_stays_here(home, args, stdin):
     (home.repo / '.env').write_text('EMPTY_KEY=\nSOME_API_KEY="0123456789abcdefghij"\nMODEL=claude-opus-with-a-long-name\n')
     code, _, err = omp(home, *TALK, *args, stdin=stdin)
     assert code == 9 and 'holds one of' in err and '0123456789' not in err
     assert omp(home, *TALK, 'claude-opus-with-a-long-name')[::2] == (4, '')
+
+
+def test_a_key_from_deep_in_the_folder_of_the_review_keeps_it_here(home):
+    deep = home.repo / 'a/b/c/d/e'
+    deep.mkdir(parents=True)
+    (deep / '.env').write_text('SOME_API_KEY=0123456789abcdefghij')
+    assert omp(home, *REVIEW, '--no-session', f'--cwd={home.repo}', 'the key 0123456789abcdefghij')[0] == 9
 
 
 def running(home):
@@ -193,10 +201,14 @@ def test_a_lost_run_starts_again_here(home, mode):
 
 @pytest.mark.parametrize('break_it', ['tunnel', 'helper', 'supervisor', 'omp'])
 @pytest.mark.parametrize('ran', [True, False])
-def test_whatever_breaks_a_review_starts_again_here_after_its_commands_ended(home, break_it, ran):
+def test_whatever_breaks_a_review_starts_again_here_after_its_commands_ended(home, monkeypatch, break_it, ran):
+    """Also when no tool call would come after that."""
+    place = home.folder / 'tmp'
+    place.mkdir()
+    monkeypatch.setenv('TMPDIR', str(place))
     fifo = home.fifo('fifo')
-    first = f"""call bash '{{"command":"exec 5>{fifo}; echo up >&5; sleep 1000 & exit"}}'""" if ran else f'echo up >{fifo}'
-    home.does(f"{first}; until [ -e {home.folder}/go ]; do sleep .05; done; call bash '{{\"command\":\"true\"}}'")
+    first = f"""call bash '{{"command":"exec 5>{fifo}; echo up >&5; setsid sleep 1000 & exit"}}'""" if ran else f'echo up >{fifo}'
+    home.does(f'{first}; sleep 1000')
     child = begin(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x')
     pipe = open(fifo)
     assert pipe.readline() == 'up\n'
@@ -204,12 +216,10 @@ def test_whatever_breaks_a_review_starts_again_here_after_its_commands_ended(hom
     victim = {'tunnel': tunnels, 'helper': helpers, 'supervisor': lambda _: [supervisor(home.root, job)],
               'omp': lambda _: processes(lambda p: (p / 'cmdline').read_bytes().startswith(b'/bin/bash\0' + os.fsencode(home.root)))}[break_it](home)[0]
     os.kill(victim, signal.SIGKILL)
-    if break_it == 'helper':   # noticed at the next call
-        (home.folder / 'go').touch()
     out, err = child.communicate(timeout=30)
     assert (child.returncode, out) == (9, b'HERE 1 \n'), err
-    if break_it != 'helper':   # it alone knows what it started
-        assert pipe.read() == ''
+    assert pipe.read() == '' and list(place.iterdir()) == []
+    if break_it != 'helper':   # it alone knows whether a command ran
         assert ('An earlier attempt' in (home.folder / 'args').read_text()) == ran
     until(lambda: not list((home.root / 'j').iterdir()))
 

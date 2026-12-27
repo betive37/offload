@@ -7,6 +7,6 @@ export default async function (pi: any) {
 	const Tool = { read: omp.ReadTool, grep: omp.GrepTool, glob: omp.GlobTool }[name as string]!;
 	const session = { cwd, settings: omp.settings, hasUI: false, getSessionFile: () => null, getSessionSpawns: () => null };
 	const result = await new Tool(session).execute("1", args).catch((error: any) => ({ content: [{ type: "text", text: error.message }], isError: true }));
-	writeFileSync(answer, JSON.stringify({ content: result.content, isError: result.isError }));
+	writeFileSync(answer, JSON.stringify(result));
 	process.kill(process.pid, "SIGKILL");
 }
