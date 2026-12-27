@@ -112,7 +112,10 @@ def main(argv):
     if Path(argv[0]).name != 'agy-run' or argv[1:2] not in (['task'], ['review']):
         os.environ['PATH'] = f"{newest() / 'shims'}:{os.environ['PATH']}"
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # Python ignores it, and that would be inherited
-        os.execvp(argv[0], argv)
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as error:   # its name may be a value put in the wrong place
+            raise ValueError(f'{error.strerror}: the program that was to be run') from None
     from .routing import SHIMS
     # agy's sandbox shows ~/.local/bin, but not links into other folders.
     place, lock = folder(Path.home() / '.local/bin')

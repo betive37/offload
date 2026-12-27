@@ -2,7 +2,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-const [port, word] = process.env.OFFLOAD_TOOLS!.split(" ");
+const [port, word, pass] = process.env.OFFLOAD_TOOLS!.split(" ");
 delete process.env.OFFLOAD_TOOLS;
 const cwd = process.env.OFFLOAD_CWD!;
 let calls = 0;
@@ -59,5 +59,10 @@ A process left running with \`&\` goes on until the end of this run; send its ou
 		pi.zod.object({ command: pi.zod.string(), timeout: pi.zod.number().optional() }), (args: any, signal: any) => ask("bash", args, signal));
 
 	// With --no-tools omp adds nothing of its own to the tools that were asked for, but then it loads no extension either.
-	pi.on("session_start", async () => pi.setActiveTools(pi.getActiveTools().filter((name: string) => ours.has(name))));
+	pi.on("session_start", async () => {
+		await pi.setActiveTools(pi.getActiveTools().filter((name: string) => ours.has(name)));
+		await ask("begin", {});
+		// Last, and nowhere else: models.yml names this variable, so a run in which something above failed has no model.
+		process.env.OFFLOAD_PASS = pass;
+	});
 }

@@ -53,8 +53,9 @@ def token():
     return (STATE / 'pass').read_text()
 
 
-def models(providers, port):
-    return json.dumps({'providers': {p.rstrip('/'): dict(transport='pi-native', baseUrl=f'http://127.0.0.1:{port}', apiKey=token())
+def models(providers, port, key):
+    """`key`: the pass, or the name of an environment variable that will hold it."""
+    return json.dumps({'providers': {p.rstrip('/'): dict(transport='pi-native', baseUrl=f'http://127.0.0.1:{port}', apiKey=key)
                                      for p in providers}})
 
 

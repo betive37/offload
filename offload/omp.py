@@ -138,6 +138,10 @@ class Tools:
         port, self.folder = self.child.stdout.readline().decode().split(maxsplit=1)
         self.port, self.closing = int(port), False
 
+    def begun(self):
+        """Has omp there replaced its tools by these?"""
+        return Path(self.folder.strip(), 'begun').exists()
+
     def watch(self, channel):
         self.child.wait()
         if not self.closing:
@@ -220,7 +224,9 @@ def main(argv):
             root = channel.seat['root']
             go['argv'] = [a.replace(JOB, channel.seat['dir']).replace(ROOT, root) for a in go['argv']]
             go['stdin'] = login.encode(job.stdin)
-            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.there[login.GATEWAY])}
+            # With tools, remote.ts sets this variable once omp's tools are replaced; before that no model answers.
+            key = 'OFFLOAD_PASS' if tools else login.token()
+            go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.there[login.GATEWAY], key)}
             if text := compaction():
                 go['files']['home/.omp/agent/config.yml'] = text
             # PI_AUTO_QA: a tool omp adds, but not to a run with --no-tools, which is what this one was here.
@@ -228,13 +234,15 @@ def main(argv):
             if tools:
                 threading.Thread(target=tools.watch, args=(channel,), daemon=True).start()
                 go['files']['remote.ts'] = (HERE / 'remote.ts').read_text()
-                go['env'] |= {'OFFLOAD_TOOLS': f'{tunnel.there[tools.port]} {tools.word}', 'OFFLOAD_CWD': cwd}
+                go['env'] |= {'OFFLOAD_TOOLS': f'{tunnel.there[tools.port]} {tools.word} {login.token()}', 'OFFLOAD_CWD': cwd}
         job.before = before
 
         def run():
             code = send(job, tell=False)
             if tools and tools.child.poll() is not None:
                 raise Lost('the helper for its tools ended early')
+            if tools and not tools.begun():
+                raise Lost('omp did not take the tools of offload there')
             if code == 137:
                 raise Lost('omp was killed there')
             if job.sink:

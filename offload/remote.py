@@ -388,8 +388,11 @@ def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
     try:
         child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
                                  stdin=stdin or subprocess.DEVNULL, stdout=stdout, umask=0o022)
-    except FileNotFoundError as error:
-        note(f'{error.strerror}: the program that was to be run')   # its name may be a value put in the wrong place
+    except OSError as error:
+        why = f'{error.strerror}: the program that was to be run'   # its name may be a value put in the wrong place
+        if not isinstance(error, FileNotFoundError):
+            raise ValueError(why) from None
+        note(why)
         return 127
     finally:
         score.write_text(before)
@@ -446,15 +449,13 @@ def execute(job, place, req, go, lease):
     lease.deadline = time.monotonic() + go['limit']
     argv = go['argv']
     if go.get('install') and (cwd / 'package.json').is_file():
-        package = json.loads((cwd / 'package.json').read_text())
         locked = lambda *names: any((cwd / name).is_file() for name in names)
         if locked('bun.lock', 'bun.lockb') and not locked('package-lock.json', 'npm-shrinkwrap.json'):
             install = ['bun', 'install', '--frozen-lockfile']
         else:
             install = ['npm', 'ci' if locked('package-lock.json', 'npm-shrinkwrap.json') else 'install', '--no-audit', '--no-fund']
-        if install[1:] != ['install', '--no-audit', '--no-fund'] or any(package.get(k) for k in ('dependencies', 'devDependencies', 'optionalDependencies', 'workspaces')):
-            if code := run(install, cwd, env, lease, stdout=sys.stderr):
-                raise ValueError(f"{' '.join(install)} failed ({code}); the command was not started")
+        if code := run(install, cwd, env, lease, stdout=sys.stderr):
+            raise ValueError(f"{' '.join(install)} failed ({code}); the command was not started")
     # subprocess looks a bare name up in our own PATH, not in the job's.
     program = shutil.which(argv[0], path=env['PATH']) if '/' not in argv[0] else argv[0]
     with tempfile.TemporaryFile(dir=place) as stdin:

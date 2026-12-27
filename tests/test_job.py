@@ -303,7 +303,7 @@ def test_the_lock_file_says_how_packages_are_installed(world, here, install):
         tool.write_text(f'#!/bin/sh\necho {name} "$@" >>installed\n')
         tool.chmod(0o755)
     for name in [] if here is None else ['package.json', *here]:
-        (world.tree / name).write_text('{"dependencies": {"x": "1"}}')
+        (world.tree / name).write_text('{"scripts": {"postinstall": "true"}}')
     out = world.run('run', '--install', '--', 'sh', '-c', 'cat installed || echo none')[1].decode()
     assert out.strip().removesuffix(' --no-audit --no-fund') == (install or 'none')
 
@@ -414,7 +414,9 @@ def test_a_server_that_answers_too_late_takes_no_seat(world):
 
 @pytest.mark.parametrize('options, package, code, hint', [([], True, 1, True), ([], True, 0, False), ([], False, 1, False), (['--get', 'x'], True, 1, True), (['--install'], True, 1, False)])
 def test_a_failure_without_the_packages_says_how_to_get_them(world, options, package, code, hint):
-    world.server('one', {'run': 1})
+    npm = world.server('one', {'run': 1}) / 'env' / env_name() / '.pixi/envs/default/bin/npm'
+    npm.write_text('#!/bin/sh\n')
+    npm.chmod(0o755)
     if package:
         (world.tree / 'package.json').write_text('{}')
     result = world.run('run', *options, '--', 'sh', '-c', f'touch x; exit {code}')
@@ -474,5 +476,10 @@ def test_a_reader_that_goes_away_ends_the_command(world):
 
 def test_a_value_in_the_place_of_the_program_is_in_no_message(world):
     world.server('one', {'run': 1})
-    code, _, err = world.run('run', '--', 'KEY=words', 'cargo', 'test')
-    assert code == 127 and 'words' not in err
+    (world.tree / 'words').write_text('')
+    for word, ends in {'KEY=words': 127, 'KEY=' + 'words' * 60: 125, './words': 125, 'words/x': 125, 'none/words': 127}.items():
+        code, _, err = world.run('run', '--', word, 'cargo', 'test')
+        assert code == ends and 'words' not in err and 'the program that was to be run' in err
+    for word in ('KEY=words', 'KEY=' + 'words' * 60):
+        code, _, err = world.run('agy', word, 'x')
+        assert code == 125 and 'words' not in err

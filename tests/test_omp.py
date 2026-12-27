@@ -28,7 +28,9 @@ echo "stdin: $(cat)"
 for a; do [ "$prev" = --session-dir ] && out=$a; [ "$prev" = --append-system-prompt ] && echo "told: $a"; prev=$a; done
 [ -z "$out" ] || { mkdir -p "$out"; echo record >"$out/s.jsonl"; }
 cat ~/.omp/agent/models.yml; echo
-call() { curl -sS --fail-with-body -H "x-word: ${OFFLOAD_TOOLS#* }" -d "[\"$1\",$2]" "http://127.0.0.1:${OFFLOAD_TOOLS% *}/" || kill -9 $$; echo; }
+read -r port word pass <<<$OFFLOAD_TOOLS
+call() { curl -sS --fail-with-body -H "x-word: $word" -d "[\"$1\",$2]" "http://127.0.0.1:$port/" || kill -9 $$; echo; }
+[ -z "$OFFLOAD_TOOLS" ] || START
 EXTRA
 exit 4
 '''
@@ -48,7 +50,7 @@ def home(tmp_path, monkeypatch):
     omp = world.root / 'omp/1.2.3/omp'
     omp.parent.mkdir()
     omp.touch(0o755)
-    world.does = lambda line='': omp.write_text(SERVER_OMP.replace('EXTRA', line))
+    world.does = lambda line='', start='call begin {} >/dev/null': omp.write_text(SERVER_OMP.replace('START', start).replace('EXTRA', line))
     world.does()
     (omp.parent / 'ready').touch()
     (tmp_path / '.config/offload').mkdir(parents=True)
@@ -175,6 +177,13 @@ def test_with_tools_turned_off_such_runs_are_as_before(home):
     assert (code, out) == (9, 'HERE 1 text\n') and 'turned off' in err
     assert (home.folder / 'args').read_text().splitlines() == [*REVIEW, '--no-session', 'x']
     assert omp(home, *TALK, 'x', begin=off)[0] == 4
+
+
+def test_an_omp_that_did_not_take_our_tools_has_no_model_and_runs_here(home):
+    home.does('grep -o "apiKey[^}]*" ~/.omp/agent/models.yml >&2', start=':')
+    code, out, err = omp(home, *REVIEW, '--no-session', '--cwd', str(home.repo), 'x', stdin=b'text')
+    assert (code, out) == (9, 'HERE 1 text\n') and 'did not take the tools' in err and 'apiKey": "OFFLOAD_PASS"' in err and 'the-pass' not in err
+    assert (home.folder / 'args').read_text().splitlines() == [*REVIEW, '--no-session', '--cwd', str(home.repo), 'x']
 
 
 @pytest.mark.parametrize('mode', ['text', 'json'])

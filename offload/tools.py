@@ -200,6 +200,11 @@ class Desk:
             return self.native('read', args, conn)
         return dict(name=os.path.normpath(name), rest=path[cut:], data=base64.b64encode(data).decode())
 
+    def begin(self, args, conn):
+        """remote.ts has put these tools in the place of omp's."""
+        Path(self.folder, 'begun').touch()
+        return {}
+
     def native(self, tool, args, conn):
         """One call of omp's own tool, in an omp that ends right after it."""
         argv = [OMP, '--no-session', '-p', '--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--no-lsp', '--no-title',
@@ -248,7 +253,7 @@ def serve(desk):
                 return self.send_error(403)
             tool, args = json.loads(self.rfile.read(int(self.headers['content-length'])))
             try:
-                if tool not in ('read', 'grep', 'glob', 'find', 'bash'):
+                if tool not in ('read', 'grep', 'glob', 'find', 'bash', 'begin'):
                     raise ValueError(f'no tool {tool}')
                 answer = getattr(desk, tool)(args, self.connection)
             except Gone:
