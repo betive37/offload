@@ -75,9 +75,7 @@ def test_a_job_waiting_for_memory_is_not_overtaken():
 
 
 def test_a_full_kind_does_not_hold_back_the_others():
-    """As many at once as rtest allowed: 4 cargo jobs and 12 in all."""
-    server = {'jobs': {'cargo': 4, 'run': 12}, 'keep': 6, 'disk': 0}
-    queue = [('cargo', 4)] * 6 + [('run', 1.5)] * 8
-    running, left = drain(server, queue, 39)
-    assert [k for k, _ in running].count('cargo') == 4 and [k for k, _ in running].count('run') == 8
-    assert [k for _, (k, _) in left] == ['cargo'] * 2
+    server = {'jobs': {'run': 8, 'omp': 40}, 'keep': 6, 'disk': 0}
+    running, left = drain(server, [('run', 4)] * 10 + [('omp', 1)] * 9, 60)
+    assert [k for k, _ in running].count('run') == 8 and [k for k, _ in running].count('omp') == 9
+    assert [k for _, (k, _) in left] == ['run'] * 2

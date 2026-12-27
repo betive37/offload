@@ -21,8 +21,11 @@ async function ask(tool: string, args: unknown, signal?: AbortSignal) {
 export default function (pi: any) {
 	const omp = pi.pi;
 	const session = (cwd: string) => ({ cwd, settings: omp.settings, hasUI: false, getSessionFile: () => null, getSessionSpawns: () => null });
+	// All five are replaced, so none ever works on this machine. `defaultInactive`: omp turns on those the run asked for,
+	// as it does with its own.
+	const ours = new Set<string>();
 	const add = (name: string, description: string, parameters: any, execute: any) =>
-		pi.registerTool({ name, label: name, description, parameters, execute: (_id: string, args: any, signal?: AbortSignal) => execute(args, signal) });
+		ours.add(name) && pi.registerTool({ name, label: name, description, parameters, defaultInactive: true, execute: (_id: string, args: any, signal?: AbortSignal) => execute(args, signal) });
 
 	for (const [name, Tool] of [["grep", omp.GrepTool], ["glob", omp.GlobTool], ["find", omp.FindTool]]) {
 		const own = new Tool(session("/"));
@@ -54,4 +57,7 @@ A command may take 300 seconds; \`timeout\` sets another limit in seconds (up to
 Long output is cut in the middle, and the path of a file with all of it is given.
 A process left running with \`&\` goes on until the end of this run; send its output to a file.`,
 		pi.zod.object({ command: pi.zod.string(), timeout: pi.zod.number().optional() }), (args: any, signal: any) => ask("bash", args, signal));
+
+	// With --no-tools omp adds nothing of its own to the tools that were asked for, but then it loads no extension either.
+	pi.on("session_start", async () => pi.setActiveTools(pi.getActiveTools().filter((name: string) => ours.has(name))));
 }

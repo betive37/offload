@@ -152,10 +152,10 @@ def test_what_a_dead_supervisor_left_in_memory_is_removed(home):
     ([a for a in TALK if a != '--no-rules'] + ['x'], '--no-rules'),
     ([*READ, '--no-tools', 'x'], 'default folder'),
     ([*TALK, '--tools', 'read,write', 'x'], 'change files'),
-    ([*TALK, '@picture.png'], 'argument @'),
-    ([*TALK, '--resume', 'x'], '--resume'),
+    ([*TALK, '@picture.png'], 'argument 11 '),
+    ([*TALK, '--resume', 'x'], 'argument 11 '),
     ([*TALK, '--system-prompt', '/etc/hostname', 'x'], 'names a file'),
-    ([*READ, '--no-session', 'x'], 'does not name its tools'),
+    ([*READ, '--no-session', 'x'], 'without --no-tools'),
     ([*REVIEW, '--no-session', '--cwd', '/no/such', 'x'], 'not a folder'),
 ])
 def test_other_runs_stay_here(home, args, why):
@@ -164,9 +164,27 @@ def test_other_runs_stay_here(home, args, why):
 
 
 def test_no_part_of_a_prompt_is_in_a_message(home):
-    for word in ('- first point: WORDS', '--other=WORDS', '@WORDS'):
+    for word in ('- first point: words', '-words', '--other=words', '@words'):
         code, _, err = omp(home, *TALK, word)
-        assert code == 9 and 'argument ' in err and 'WORDS' not in err
+        assert code == 9 and 'argument 11 is' in err and 'words' not in err
+
+
+def test_with_tools_turned_off_such_runs_are_as_before(home):
+    off = "import offload.omp; offload.omp.tools_here = lambda: False; "
+    code, out, err = omp(home, *REVIEW, '--no-session', 'x', stdin=b'text', begin=off)
+    assert (code, out) == (9, 'HERE 1 text\n') and 'turned off' in err
+    assert (home.folder / 'args').read_text().splitlines() == [*REVIEW, '--no-session', 'x']
+    assert omp(home, *TALK, 'x', begin=off)[0] == 4
+
+
+@pytest.mark.parametrize('mode', ['text', 'json'])
+def test_a_reader_that_goes_away_does_not_start_the_run_again(home, mode):
+    go = home.fifo('go')
+    home.does(f'read -r _ <{go}; echo later')
+    child = begin(home, *TALK, '--mode', mode, 'x')
+    with go.open('w'):
+        child.stdout.close()
+    assert child.wait(20) == 141 and b'runs here' not in child.stderr.read()
 
 
 def running(home):

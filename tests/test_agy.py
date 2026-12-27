@@ -45,6 +45,7 @@ def agy(copy, *args, **kwargs):
 @pytest.mark.parametrize('line, out, code', [
     ('python3 -m pytest -q tests', 'SENT |{cwd}|run -- python -m pytest -q tests', 5),
     ('cargo test --locked', 'SENT |{cwd}|run -- cargo test --locked', 5),
+    ('npm run build', 'SENT |{cwd}|run --install -- npm run build', 5),
     ('python x.py', 'LOCAL x.py', 0),
     ('cargo --version', 'LOCAL --version', 0),
     ('pytest /etc', '', 125),
@@ -94,8 +95,8 @@ def test_a_killed_run_ends_what_it_sent(copy):
     killed.wait()
 
 
-@pytest.mark.parametrize('line', ['pytest --foo=WORDS', 'pytest -k "WORDS;"', 'cargo test /WORDS', 'cargo test --config WORDS="x"'])
-def test_a_refusal_names_no_value(copy, line):
+@pytest.mark.parametrize('line, where', [('pytest --foo=WORDS', '(word 2)'), ('pytest -q -k "WORDS;"', '-k (word 4)'), ('cargo test /WORDS', '(word 3)'), ('cargo test -jWORDS x', '(word 3)'), ('pytest --k-WORDS', '(word 2)')])
+def test_a_refusal_names_no_value(copy, line, where):
     child = agy(copy, 'bash', '-c', line)
     err = child.communicate()[1]
-    assert child.returncode == 125 and 'unsupported argument' in err and 'WORDS' not in err
+    assert child.returncode == 125 and f'unsupported argument {where}\n' in err and 'WORDS' not in err

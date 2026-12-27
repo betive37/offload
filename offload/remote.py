@@ -102,11 +102,12 @@ class Lease:
 class Arriving:
     """The bytes of files on the lease, as a file."""
 
-    def __init__(self, lease):
-        self.lease, self.buffer, self.ended = lease, io.BytesIO(), False
+    def __init__(self, lease, keep):
+        self.lease, self.keep, self.buffer, self.ended = lease, keep, io.BytesIO(), False
 
     def read(self, size):
         while not (data := self.buffer.read(size)) and not self.ended:
+            room(self.keep)
             piece = self.lease.message()
             self.buffer, self.ended = io.BytesIO(piece), piece == b''
         return data
@@ -229,6 +230,12 @@ def marked():
 def disk():
     stat = os.statvfs(ROOT)
     return stat.f_bavail * stat.f_frsize >> 20
+
+
+def room(keep):
+    """Looked at while files arrive: there may be more of them than when the job asked for its seat."""
+    if (free := disk()) < keep:
+        raise OSError(f'disk: {free} MB free, {keep} MB must stay free')
 
 
 def missing(req):
@@ -382,7 +389,7 @@ def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
         child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
                                  stdin=stdin or subprocess.DEVNULL, stdout=stdout, umask=0o022)
     except FileNotFoundError as error:
-        note(error.strerror + ':', error.filename)
+        note(f'{error.strerror}: the program that was to be run')   # its name may be a value put in the wrong place
         return 127
     finally:
         score.write_text(before)
@@ -440,13 +447,12 @@ def execute(job, place, req, go, lease):
     argv = go['argv']
     if go.get('install') and (cwd / 'package.json').is_file():
         package = json.loads((cwd / 'package.json').read_text())
-        if go['install'] == 'npm':
-            locked = any((cwd / name).is_file() for name in ('package-lock.json', 'npm-shrinkwrap.json'))
-            install = ['npm', 'ci' if locked else 'install', '--no-audit', '--no-fund']
+        locked = lambda *names: any((cwd / name).is_file() for name in names)
+        if locked('bun.lock', 'bun.lockb') and not locked('package-lock.json', 'npm-shrinkwrap.json'):
+            install = ['bun', 'install', '--frozen-lockfile']
         else:
-            locked = any((cwd / name).is_file() for name in ('bun.lock', 'bun.lockb'))
-            install = ['bun', 'install'] + (['--frozen-lockfile'] if locked else [])
-        if locked or any(package.get(k) for k in ('dependencies', 'devDependencies', 'optionalDependencies', 'workspaces')):
+            install = ['npm', 'ci' if locked('package-lock.json', 'npm-shrinkwrap.json') else 'install', '--no-audit', '--no-fund']
+        if install[1:] != ['install', '--no-audit', '--no-fund'] or any(package.get(k) for k in ('dependencies', 'devDependencies', 'optionalDependencies', 'workspaces')):
             if code := run(install, cwd, env, lease, stdout=sys.stderr):
                 raise ValueError(f"{' '.join(install)} failed ({code}); the command was not started")
     # subprocess looks a bare name up in our own PATH, not in the job's.
@@ -470,7 +476,8 @@ def job_main(req):
         say(state='seat', job=job.name, dir=str(place), root=str(ROOT))
         if req['files']:
             try:
-                unpack(Arriving(lease), job / 'src')
+                unpack(Arriving(lease, req['server']['disk']), job / 'src')
+                room(req['server']['disk'])
             except (OSError, EOFError, tarfile.TarError) as error:
                 say(state='reject', why=f'copying failed: {error}')
                 return 0

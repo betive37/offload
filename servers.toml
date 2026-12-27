@@ -1,7 +1,11 @@
 # One line per server. The order is the order of preference.
 #   ssh      address; dir: work folder (relative to the login folder); arch: uname -m
-#   jobs     kinds of work it takes, and how many of each at once (cargo, omp = model runs, run = anything else)
+#   jobs     kinds of work it takes, and how many of each at once (run = a command, omp = a model run)
 #   keep_gb  memory left alone; disk_gb: free disk left alone
 # After adding a line: offload prepare <name>
+
+# Model runs with tools go too, and their tools work here. With false they stay here altogether.
+tools_here = true
+
 [servers]
-chopin16 = { ssh = "jaehyun@chopin16", dir = "test/offload", arch = "x86_64", jobs = { cargo = 4, run = 12, omp = 40 }, keep_gb = 6, disk_gb = 15 }
+chopin16 = { ssh = "jaehyun@chopin16", dir = "test/offload", arch = "x86_64", jobs = { run = 8, omp = 40 }, keep_gb = 6, disk_gb = 15 }

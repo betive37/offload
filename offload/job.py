@@ -128,7 +128,7 @@ class Beat:
                 return len(data)
         channel.answer = None
         try:
-            left = pack(Frames(), [(name, os.path.join(top, name)) for name in names], kept=kept)
+            left = pack(Frames(), [(name, os.path.join(top, name)) for name in names], kept=kept, top=os.path.realpath(top))
             if kept:
                 note('not sent:', ', '.join(kept[:10]) + ', ...' * (len(kept) > 10))
             if left:   # a test that is missing there would not fail
@@ -140,6 +140,18 @@ class Beat:
             pass
         if channel.answer != 'files':
             raise ValueError(channel.why)
+
+
+def put(sink, data):
+    """When nobody reads our output any more this ends like any command would, whatever else has or has not worked."""
+    try:
+        sink.write(data)
+        sink.flush()
+    except OSError as error:
+        if not isinstance(error, BrokenPipeError):
+            note(f'its output could not be written: {error.strerror}')
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)   # for what Python still holds
+        raise SystemExit(128 + signal.SIGPIPE) from None
 
 
 class Output:
@@ -169,8 +181,7 @@ class Output:
 
     def put(self, data):
         if data:
-            self.sink.write(data)
-            self.sink.flush()
+            put(self.sink, data)
 
 
 def find_seat(names, table, request, beat, tell=True):
@@ -225,13 +236,12 @@ class Job:
     """What to send, run and bring back. Paths on the server are relative to the job's folder there."""
 
     def __init__(self, kind, mem, what, argv, cwd):
-        self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
+        self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`, no part of argv
         self.tree = None      # (local folder, function that returns [names below it to copy to src/], [names that stay])
         self.fetch = []       # names below cwd to bring back
         self.into = None      # local folder for them, where nothing has their names yet
         self.sink = None      # io.BytesIO: where output goes instead of our stdout
-        self.limit, self.keep = 3600, False
-        self.install = None   # 'npm' or 'bun': install its packages first
+        self.limit, self.keep, self.install = 3600, False, False
         self.omp = None       # the omp version it needs
         self.before = None    # called with (channel, server, go) between the copy and the start; may complete `go`
         self.size = 0         # bytes to copy

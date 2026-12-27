@@ -20,7 +20,10 @@ def manifest(root):
     if checkout(root) is None:
         raise ValueError(f'not a Git working tree: {root}')
     git = ['git', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.']
-    for entry in sorted(set(sp.check_output(git, cwd=root, env=git_env()).split(b'\0'))):
+    done = sp.run(git, cwd=root, env=git_env(), capture_output=True)
+    if done.returncode or done.stderr:   # a folder it cannot read is only a warning to Git, but its files would be missing
+        raise ValueError('nothing was run, because Git could not list all files: ' + os.fsdecode(done.stderr).strip())
+    for entry in sorted(set(done.stdout.split(b'\0'))):
         if not entry or entry.endswith(b'/'):
             continue
         path = root / os.fsdecode(entry)

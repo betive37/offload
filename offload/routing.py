@@ -96,9 +96,15 @@ def validate(argv):
                 continue
         elif re.fullmatch(r'[\w./][\w./:+\[\]-]*', arg) and not arg.startswith('/') and '..' not in PurePosixPath(arg).parts:
             continue
-        raise ValueError(f"unsupported argument {len(argv) - len([*it]) - 1}: {re.match('-{0,2}[a-z-]*', arg)[0] if arg.startswith('-') else 'a path or name'}")   # no value in a message
+        # Never what was written: a name from the lists above, and which word of the command.
+        raise ValueError(f"unsupported argument {opt + ' ' if opt in VALUES[group] else ''}(word {len(argv) - len([*it])})")
     if argv[0] in PYTHON:
         return ['python', *argv[1:]]
     if argv[0] == 'py.test':
         return ['pytest', *argv[1:]]
     return argv
+
+
+def options(argv):
+    """For `offload run`: these stand-ins know what they stand for, so nobody has to ask for the packages."""
+    return ['--install'] if argv[0] in JS else []

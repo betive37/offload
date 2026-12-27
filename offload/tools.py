@@ -27,6 +27,7 @@ import traceback
 
 OMP = Path.home() / '.local/opt/omp-run/omp'   # the wrapper: it sets which settings omp uses; only a leading -p makes it wait
 WHOLE = 4 << 20     # a larger file is read here, not sent
+KEPT = 16 << 20     # bytes of it in the file, as in omp; then only the end
 SHOWN = 40_000      # bytes of a command's output, half from each end; omp cuts at 50 KB
 # As in omp's own shell: a call starts in the same folder every time and takes over variables, functions and aliases
 # from the call that ended last.
@@ -62,6 +63,7 @@ class Printed:
 
     def __init__(self, out):
         self.out, self.turn, self.done, self.open = out, threading.Lock(), False, True
+        self.size, self.last = 0, b''
         self.pipe, self.writer = os.pipe()
         os.set_blocking(self.pipe, False)
         threading.Thread(target=self.copy, daemon=True).start()
@@ -72,18 +74,27 @@ class Printed:
             with self.turn, contextlib.suppress(BlockingIOError):   # the other one has read it meanwhile
                 data = os.read(self.pipe, 65536)
                 if not self.done:
-                    self.out.write(data)
+                    self.keep(data)
                 if not data:
                     self.open = False
                     os.close(self.pipe)
+
+    def keep(self, data):
+        room = max(KEPT - self.size, 0)
+        self.size += len(data)
+        self.out.write(data[:room])
+        self.last = (self.last + data[room:])[-SHOWN:]
 
     def finish(self):
         """The command has ended: what it printed is written or still in the pipe."""
         with self.turn:
             if self.open:
                 waiting = struct.unpack('i', fcntl.ioctl(self.pipe, termios.FIONREAD, bytes(4)))[0]
-                self.out.write(os.read(self.pipe, waiting) if waiting else b'')
+                self.keep(os.read(self.pipe, waiting) if waiting else b'')
             self.done = True
+            if lost := max(self.size - KEPT - len(self.last), 0):
+                self.out.write(b'\n[... %d bytes were not kept ...]\n' % lost)
+            self.out.write(self.last)
             self.out.flush()
 
 
@@ -153,7 +164,8 @@ class Desk:
                 raise Gone
             with tempfile.NamedTemporaryFile(dir=self.folder, suffix='.log', delete=False) as file:
                 shutil.copyfileobj(out, file)
-        return f'{first}\n\n[... the middle is left out; all {size} bytes are in {file.name} ...]\n\n{last}'
+        what = f'all {size} bytes are' if size <= KEPT else f'more was printed than is kept; the first {KEPT >> 20} MB and the last bytes are'
+        return f'{first}\n\n[... the middle is left out; {what} in {file.name} ...]\n\n{last}'
 
     def bash(self, args, conn):
         self.ran += 1
@@ -251,6 +263,7 @@ def serve(desk):
 
         def log_message(self, *_):
             pass
+    http.server.ThreadingHTTPServer.request_queue_size = 128
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Call)
     server.handle_error = lambda *_: None   # the other side went away
     threading.Thread(target=server.serve_forever, daemon=True).start()

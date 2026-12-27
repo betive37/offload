@@ -256,3 +256,13 @@ def test_a_command_may_open_its_output_again(helper):
     for _ in range(20):
         assert helper.text('bash', command='seq 2000; setsid sleep 1000 & seq 1000 >/dev/stderr; seq 3000 4000; setsid sleep 1000 &').endswith('3999\n4000')
     assert helper.text('bash', command='setsid yes >/dev/null & echo $!; setsid yes & sleep .1; echo end >/dev/stderr').count('\n') > 100
+
+
+def test_endless_output_is_not_all_kept(helper):
+    text = helper.text('bash', command='yes 1234567 | head -c 40000000; echo the end')
+    assert text.startswith('1234567\n') and text.endswith('the end') and 'more was printed than is kept; the first 16 MB' in text
+    path = text.partition('last bytes are in ')[2].partition(' ...]')[0]
+    kept = open(path).read()
+    assert (16 << 20) < len(kept) < (16 << 20) + 50000 and kept.endswith('the end\n')
+    lost = int(kept.partition('\n[... ')[2].partition(' bytes were not kept')[0])
+    assert len(kept) - len(f'\n[... {lost} bytes were not kept ...]\n') + lost == 40000008

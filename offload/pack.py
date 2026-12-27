@@ -34,9 +34,9 @@ def results(top, names, left):
                 yield here(entry), entry
 
 
-def pack(out, files, left=None, kept=None):
+def pack(out, files, left=None, kept=None, top=None):
     """Write these (name, path) to `out`, a folder without what is in it; return [(name, why)] of what could not be.
-    With a list as `kept`, links that lead out of where they are sent do not go but are added to it."""
+    With a list as `kept`, links that lead out of `top`, as written or in the end, do not go but are added to it."""
     left = [] if left is None else left
     with gzip.GzipFile(fileobj=out, mode='wb', compresslevel=1, mtime=0) as packed, \
             tarfile.open(fileobj=packed, mode='w|', bufsize=CHUNK, format=tarfile.GNU_FORMAT, copybufsize=CHUNK) as tar:
@@ -48,7 +48,9 @@ def pack(out, files, left=None, kept=None):
                 if info is None or not (info.isreg() or info.isdir() or info.issym()):
                     left.append((name, 'it is not a file'))
                     continue
-                if kept is not None and info.issym() and os.path.normpath(os.path.join(os.path.dirname(name), info.linkname)).startswith(('/', '..')):
+                if kept is not None and info.issym() and (
+                        os.path.normpath(os.path.join(os.path.dirname(name), info.linkname)).split('/')[0] in ('', '..')   # as written
+                        or not PurePath(os.path.realpath(os.path.join(os.path.dirname(path), info.linkname))).is_relative_to(top)):
                     kept.append(name)
                     continue
                 if info.isreg():

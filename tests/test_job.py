@@ -283,15 +283,29 @@ def test_what_goes_is_what_is_there_after_the_wait(world):
     assert (waiting.returncode, out) == (0, b'new\nsub\n') and b'not sent: latest' in err
 
 
-@pytest.mark.parametrize('argv, kind, install', [
-    (['cargo', 'test'], 'cargo', None), (['env', 'A=1', 'B=x y', 'cargo', 'test'], 'cargo', None), (['env', 'A=1', 'npm', 'test'], 'run', 'npm'),
-    (['env', 'A=1', 'npm', 'ci'], 'run', None), (['bun', 'test'], 'run', 'bun'), (['env', '-i', 'cargo', 'test'], 'run', None), (['env'], 'run', None), (['env', 'A=1'], 'run', None)])
-def test_what_a_command_needs_does_not_depend_on_env(argv, kind, install, world, monkeypatch):
+@pytest.mark.parametrize('argv', [['cargo', 'test'], ['env', 'A=1', 'cargo', 'test'], ['timeout', '600', 'npm', 'test'], ['bash', '-c', 'cargo test'], ['pytest'], ['./x']])
+def test_nothing_depends_on_what_the_command_is(argv, world, monkeypatch):
+    """What is reserved and installed first is what the options say; the command is only passed on."""
     import offload.cli as cli
     sent = []
     monkeypatch.setattr(cli, 'send', lambda job, *_: sent.append(job) or 0)
     monkeypatch.chdir(world.tree)
-    assert cli.run(['--', *argv]) == 0 and [(job.kind, job.install, job.argv) for job in sent] == [(kind, install, argv)]
+    assert cli.run(['--', *argv]) == 0 == cli.run(['--install', '--mem', '1', '--', *argv])
+    assert [(job.kind, job.mem, job.install, job.what, job.argv) for job in sent] == [('run', 4096, False, 'tree', argv), ('run', 1024, True, 'tree', argv)]
+
+
+@pytest.mark.parametrize('here, install', [
+    (['package-lock.json'], 'npm ci'), (['npm-shrinkwrap.json', 'bun.lock'], 'npm ci'), (['bun.lock'], 'bun install --frozen-lockfile'), (['bun.lockb'], 'bun install --frozen-lockfile'), ([], 'npm install'), (None, None)])
+def test_the_lock_file_says_how_packages_are_installed(world, here, install):
+    root = world.server('one', {'run': 1})
+    for name in ('npm', 'bun'):
+        tool = root / 'env' / env_name() / '.pixi/envs/default/bin' / name
+        tool.write_text(f'#!/bin/sh\necho {name} "$@" >>installed\n')
+        tool.chmod(0o755)
+    for name in [] if here is None else ['package.json', *here]:
+        (world.tree / name).write_text('{"dependencies": {"x": "1"}}')
+    out = world.run('run', '--install', '--', 'sh', '-c', 'cat installed || echo none')[1].decode()
+    assert out.strip().removesuffix(' --no-audit --no-fund') == (install or 'none')
 
 
 def test_a_sender_killed_while_copying_leaves_nothing(world):
@@ -342,7 +356,7 @@ def test_what_is_here_is_never_touched_by_results(world, here):
 
 
 @pytest.mark.parametrize('command, options, why', [
-    (['npm', 'run', 'build'], [], 'npm install --no-audit --no-fund failed (3); the command was not started'),
+    (['npm', 'run', 'build'], ['--install'], 'npm install --no-audit --no-fund failed (3); the command was not started'),
     (['sleep', '1000'], ['--hours', '0.0001'], 'stopped after 0.0001 hours')])
 def test_what_is_not_the_commands_own_end_is_125_with_a_reason(world, command, options, why):
     root = world.server('one', {'run': 1})
@@ -396,3 +410,69 @@ def test_a_server_that_answers_too_late_takes_no_seat(world):
     for child in (waiting, first):
         child.terminate()
         child.communicate(timeout=20)
+
+
+@pytest.mark.parametrize('options, package, code, hint', [([], True, 1, True), ([], True, 0, False), ([], False, 1, False), (['--get', 'x'], True, 1, True), (['--install'], True, 1, False)])
+def test_a_failure_without_the_packages_says_how_to_get_them(world, options, package, code, hint):
+    world.server('one', {'run': 1})
+    if package:
+        (world.tree / 'package.json').write_text('{}')
+    result = world.run('run', *options, '--', 'sh', '-c', f'touch x; exit {code}')
+    assert result[0] == code and ('add --install before --' in str(result[2])) == hint
+
+
+def test_files_added_during_the_wait_do_not_take_the_disk_that_must_stay_free(world):
+    root = world.server('one', {'run': 1}, disk=98)
+    first, pipe, job = started(world)
+    # A disk of 100 MB with only the files of jobs on it.
+    code = """import offload.job as j; j.CODE = j.CODE.replace("def disk():\\n", "def disk():\\n    return 100 - (sum(p.stat().st_size for p in JOBS.glob('*/src/*') if p.is_file()) >> 20)\\n")
+from offload.cli import main; sys.exit(main())"""
+    waiting = world.start('run', '--', 'echo', 'ran', code=code)
+    assert b'waiting' in waiting.stderr.readline()
+    (world.tree / 'added').write_bytes(os.urandom(5 << 20))
+    first.terminate()
+    first.communicate(timeout=20)
+    out, err = waiting.communicate(timeout=30)
+    assert (waiting.returncode, out) == (125, b'') and b'disk: ' in err and b'98 MB must stay free' in err and list((root / 'j').iterdir()) == []
+
+
+def test_a_folder_git_cannot_read_stops_the_run(world):
+    world.server('one', {'run': 1})
+    (world.tree / 'closed').mkdir()
+    (world.tree / 'closed').chmod(0)
+    code, out, err = world.run('run', '--', 'echo', 'ran')
+    assert (code, out) == (125, b'') and 'nothing was run' in err and 'closed' in err
+    (world.tree / '.gitignore').write_text('closed/\n')
+    assert world.run('run', '--', 'echo', 'ran')[:2] == (0, b'ran\n')
+
+
+def test_results_do_not_go_through_a_link(world):
+    world.server('one', {'run': 1})
+    (world.folder / 'other').mkdir()
+    (world.tree / 'offload-results').symlink_to('../other')
+    code, out, err = world.run('run', '--get', 'x', '--', 'touch', 'x')
+    assert code == 125 and 'is a link' in err and list((world.folder / 'other').iterdir()) == []
+
+
+def test_a_link_is_judged_by_where_it_ends(world):
+    world.server('one', {'run': 1})
+    (world.folder / 'outside').write_text('WORDS')
+    (world.tree / '..odd').mkdir()
+    for name, to in {'a': '.', 'b': 'a/../outside', 'c': 'b', 'd': '..odd', 'e': 'missing', 'sub/f': '../sub/new.txt', 'g': '/etc/hostname', 'i': '../tree/sub', 'h': 'h'}.items():
+        (world.tree / name).symlink_to(to)
+    code, out, err = world.run('run', '--', 'find', '.', '-type', 'l')
+    assert code == 0 and sorted(out.decode().split()) == ['./a', './d', './e', './h', './sub/f'] and 'not sent: b, c, g, i\n' in err
+
+
+def test_a_reader_that_goes_away_ends_the_command(world):
+    root = world.server('one', {'run': 1})
+    child = world.start('run', '--', 'yes')
+    child.stdout.read(10)
+    child.stdout.close()
+    assert child.wait(20) == 141 and list((root / 'j').iterdir()) == []
+
+
+def test_a_value_in_the_place_of_the_program_is_in_no_message(world):
+    world.server('one', {'run': 1})
+    code, _, err = world.run('run', '--', 'KEY=words', 'cargo', 'test')
+    assert code == 127 and 'words' not in err

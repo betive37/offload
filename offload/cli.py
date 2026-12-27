@@ -38,16 +38,11 @@ def result_path(text):
     return str(path)
 
 
-def behind_env(argv):
-    """The command itself, in `env NAME=value command`."""
-    at = next((i for i, word in enumerate(argv[1:], 1) if '=' not in word), None)
-    return argv[at:] if argv[0] == 'env' and at else argv
-
-
 def run(args):
     options = argparse.ArgumentParser(prog='offload run', usage='offload run [options] -- <command>')
     options.add_argument('--get', action='append', default=[], metavar='PATH', type=result_path, help='bring this file or folder back, into a new folder below offload-results/ (repeatable)')
-    options.add_argument('--mem', type=gigabytes, metavar='GB', help='memory to reserve (cargo 4, other 1.5)')
+    options.add_argument('--mem', type=gigabytes, metavar='GB', help='memory to reserve (default 4)')
+    options.add_argument('--install', action='store_true', help='first install the packages of package.json here, with npm or bun as its lock file says')
     options.add_argument('--arch', help='only servers with this CPU (x86_64, aarch64)')
     options.add_argument('--server', help='only this server')
     options.add_argument('--hours', type=float, default=1, help='stop the command after this long (default 1)')
@@ -71,23 +66,23 @@ def run(args):
     files = tree.chosen(root)[0]
     if not files:
         raise ValueError(f'Git knows no files in {root}')
-    program, *words = behind_env(argv)
-    kind = 'cargo' if program == 'cargo' else 'run'
-    job = Job(kind, ns.mem or MEMORY[kind], program, argv, str(Path('src') / cwd.relative_to(root)))
+    job = Job('run', ns.mem or MEMORY['run'], root.name, argv, str(Path('src') / cwd.relative_to(root)))
     job.tree = root, tree.chosen
     job.size = tree.size(root, files)
     job.limit, job.keep = ns.hours * 3600, ns.keep
-    job.install = program if program in ('npm', 'bun') and words[:1] not in (['ci'], ['install'], ['i']) else None
+    job.install = ns.install
     if ns.get:
         # Always a new folder, which Git ignores: what is here already is never touched.
         results = cwd / 'offload-results'
+        if results.is_symlink():
+            raise ValueError('offload-results is a link; results are not written through it')
         results.mkdir(exist_ok=True)
         with contextlib.suppress(FileExistsError), open(results / '.gitignore', 'x') as ignore:
             ignore.write('*\n')
         job.fetch, job.into = ns.get, Path(tempfile.mkdtemp(dir=results, prefix=time.strftime('%m%d-%H%M%S-')))
         job.into.chmod(0o755)
         try:
-            return send(job, ns.arch, ns.server)
+            return ended(send(job, ns.arch, ns.server), job, cwd)
         finally:
             if any(job.into.iterdir()):
                 note(f'results: {job.into.relative_to(cwd)}/')
@@ -95,7 +90,13 @@ def run(args):
                 job.into.rmdir()
     if 'build' in argv:
         note('build outputs are not copied back; name them with --get')
-    return send(job, ns.arch, ns.server)
+    return ended(send(job, ns.arch, ns.server), job, cwd)
+
+
+def ended(code, job, cwd):
+    if code and not job.install and (cwd / 'package.json').is_file():
+        note('the packages of package.json were not installed there; if that is why it failed, add --install before --')
+    return code
 
 
 def main():

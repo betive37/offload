@@ -10,7 +10,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from routing import split, validate
+from routing import options, split, validate
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
         from agy import request
         return request(here / 'channel', args)
     offload = Path(__file__).resolve().parent.parent / 'bin/offload'
-    os.execv(offload, [str(offload), 'run', '--', *args])
+    os.execv(offload, [str(offload), 'run', *options(args), '--', *args])
 
 
 if __name__ == '__main__':

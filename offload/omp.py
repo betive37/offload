@@ -19,8 +19,8 @@ import threading
 import urllib.request
 
 from . import login
-from .config import MEMORY, SSH, servers
-from .job import Job, Lost, Unavailable, note, send
+from .config import MEMORY, SSH, servers, tools_here
+from .job import Job, Lost, Unavailable, note, put, send
 from .prepare import prepare_omp
 from .tools import adopt, children
 
@@ -63,7 +63,7 @@ def parse(argv):
         elif word in SWITCHES:
             options['-p' if word == '--print' else word] = True
         elif word.startswith(('-', '@')):
-            raise Stay('argument ' + re.match('--?[a-z-]*|@', word)[0])   # no more of it than its name
+            raise Stay(f'argument {len(argv) - len(rest)} is not one it knows')   # never what was written
         else:
             messages.append(word)
     if not options.get('--model', '').startswith(PROVIDERS):
@@ -75,8 +75,8 @@ def parse(argv):
     for name in ('--system-prompt', '--append-system-prompt'):
         if len(options.get(name, '')) < 4096 and os.path.exists(options.get(name, '')):
             raise Stay(f'{name} names a file')
-    if not options.get('--tools') and '--no-tools' not in options:
-        raise Stay('it does not name its tools')
+    if '--no-tools' not in options:   # then settings and plugins add to the tools it names
+        raise Stay('without --no-tools it has more tools than it names')
     if not set(filter(None, options.get('--tools', '').split(','))) <= READING:
         raise Stay('its tools can change files')
     return options, messages
@@ -100,6 +100,8 @@ def plan(argv, stdin):
     cwd = os.path.abspath(options.pop('--cwd', '.'))
     if not options.get('--tools'):
         cwd = None
+    elif not tools_here():
+        raise Stay('runs with tools are turned off in servers.toml')
     else:
         if not os.path.isdir(cwd):
             raise Stay('its --cwd is not a folder')
@@ -221,7 +223,8 @@ def main(argv):
             go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.there[login.GATEWAY])}
             if text := compaction():
                 go['files']['home/.omp/agent/config.yml'] = text
-            go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives'}
+            # PI_AUTO_QA: a tool omp adds, but not to a run with --no-tools, which is what this one was here.
+            go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives', 'PI_AUTO_QA': '0'}
             if tools:
                 threading.Thread(target=tools.watch, args=(channel,), daemon=True).start()
                 go['files']['remote.ts'] = (HERE / 'remote.ts').read_text()
@@ -235,8 +238,7 @@ def main(argv):
             if code == 137:
                 raise Lost('omp was killed there')
             if job.sink:
-                sys.stdout.buffer.write(job.sink.getvalue())
-                sys.stdout.buffer.flush()
+                put(sys.stdout.buffer, job.sink.getvalue())
             return code
         try:
             adopt(bool(cwd))
