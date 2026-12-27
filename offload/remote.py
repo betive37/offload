@@ -25,6 +25,7 @@ import time
 
 ROOT = Path.cwd()
 JOBS, QUEUE, CACHE = ROOT / 'j', ROOT / 'queue', ROOT / 'cache'
+IN_MEMORY, ROOM = '/dev/shm/offload-', 200   # an omp job has all its files there, so what its tools show is on no disk; MB they may take
 SILENT = 300  # the sender writes every 20 seconds; this long without a byte means the line is dead
 SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 FETCH = ['-fsSL', '--retry', '5', '--connect-timeout', '20', '--speed-limit', '50000', '--speed-time', '20']  # a stalled download starts again
@@ -207,17 +208,22 @@ def used(running):
     return int(sum(min(r['mem'], held[r['id']]) for r in running))
 
 
+def files_of(job, omp):
+    """Where the files of a job are."""
+    return Path(IN_MEMORY + job.name) if omp else job
+
+
 def marked():
     """(pid, job) of every process of a job, wherever it was re-parented to: it carries the job's mark, or works in the
     job's folder in case it has cleared its environment."""
-    mine = os.fsencode(JOBS) + b'/'
+    mine = re.compile(b'(?:%s/|%s)([^/]+)' % (re.escape(os.fsencode(JOBS)), IN_MEMORY.encode()))
     for proc in Path('/proc').iterdir():
         if proc.name.isdigit():
             with contextlib.suppress(OSError):
                 marks = [item[12:] for item in (proc / 'environ').read_bytes().split(b'\0') if item.startswith(b'OFFLOAD_JOB=')]
                 cwd = os.readlink(os.fsencode(proc / 'cwd'))
-                if marks or cwd.startswith(mine):
-                    yield int(proc.name), os.fsdecode(marks[0] if marks else cwd[len(mine):].split(b'/')[0])
+                if marks or (at := mine.match(cwd)):
+                    yield int(proc.name), os.fsdecode(marks[0] if marks else at[1])
 
 
 def disk():
@@ -230,6 +236,8 @@ def missing(req):
         return 'its tools are not prepared'
     if req.get('omp') and not (ROOT / 'omp' / req['omp'] / 'ready').is_file():
         return f"omp {req['omp']} is not installed"
+    if req.get('omp') and not os.path.ismount('/dev/shm'):
+        return 'it has no folder in memory'
 
 
 def seat(req, lease):
@@ -295,6 +303,8 @@ def sweep(job, pause=time.sleep):
 def clean(job):
     """Remove a job folder; what identifies it goes last, so an interrupted removal is finished by the next job."""
     try:
+        with contextlib.suppress(FileNotFoundError):
+            shutil.rmtree(files_of(job, True))
         # Tests can leave read-only trees. GNU chmod -R does not follow nested links.
         subprocess.run(['chmod', '-R', 'u+rwX', '--', job], check=True)
         for path in sorted(job.iterdir(), key=lambda p: ('job.json', 'lock').index(p.name) if p.name in ('job.json', 'lock') else -1):
@@ -307,8 +317,8 @@ def clean(job):
         note('could not remove', job, error)
 
 
-def environment(job, req):
-    home, tmp = job / 'home', job / 't'
+def environment(job, place, req):
+    home, tmp = place / 'home', place / 't'
     cargo = home / '.cargo'
     for folder in (cargo, home / '.config', home / '.cache', tmp):
         folder.mkdir(parents=True)
@@ -350,7 +360,19 @@ def reap_adopted(foreground=None):
             return
 
 
-def run(command, cwd, env, lease, stdin=None, stdout=None):
+def fits(place):
+    """Its files come over the line or from omp itself, so a look every two seconds is enough."""
+    size = 0
+    for folder, _, files in os.walk(place):
+        for name in files:
+            with contextlib.suppress(FileNotFoundError):
+                size += os.lstat(os.path.join(folder, name)).st_blocks * 512
+    if size > ROOM << 20:
+        raise ValueError(f'its files take more than {ROOM} MB of memory')
+
+
+def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
+    """`place`: its files are in memory there."""
     lease.wait(0)
     # When memory really runs out the kernel should take this job, not the experiment next to it.
     score = Path('/proc/self/oom_score_adj')
@@ -375,7 +397,9 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
             try:
                 while child.poll() is None:
                     reap_adopted(child.pid)
-                    lease.wait(SILENT, reader)
+                    if place:
+                        fits(place)
+                    lease.wait(2 if place else SILENT, reader)
             finally:
                 signal.set_wakeup_fd(old_fd)
                 signal.signal(signal.SIGCHLD, handler)
@@ -398,16 +422,16 @@ def run(command, cwd, env, lease, stdin=None, stdout=None):
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def execute(job, req, go, lease):
+def execute(job, place, req, go, lease):
     """The command's exit code. Raises when that is not what ended it."""
-    cwd = job / go['cwd']
-    if not cwd.resolve().is_relative_to(job):
+    cwd = place / go['cwd']
+    if not cwd.resolve().is_relative_to(place):
         raise ValueError('unsafe working directory')
     cwd.mkdir(parents=True, exist_ok=True)
-    env = environment(job, req)
+    env = environment(job, place, req)
     env.update(go.get('env', {}))
     for name, text in go.get('files', {}).items():
-        path = job / name
+        path = place / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     lease.deadline = time.monotonic() + go['limit']
@@ -425,10 +449,10 @@ def execute(job, req, go, lease):
                 raise ValueError(f"{' '.join(install)} failed ({code}); the command was not started")
     # subprocess looks a bare name up in our own PATH, not in the job's.
     program = shutil.which(argv[0], path=env['PATH']) if '/' not in argv[0] else argv[0]
-    with tempfile.TemporaryFile(dir=job) as stdin:
+    with tempfile.TemporaryFile(dir=place) as stdin:
         stdin.write(base64.b64decode(go.get('stdin', '')))
         stdin.seek(0)
-        return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin)
+        return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin, place=place if req['omp'] else None)
 
 
 def job_main(req):
@@ -437,9 +461,11 @@ def job_main(req):
     if not found:
         return 0
     job, held = found
+    place = files_of(job, req['omp'])
     kept = False
     try:
-        say(state='seat', job=job.name, dir=str(job))
+        place.mkdir(mode=0o700, exist_ok=place == job)
+        say(state='seat', job=job.name, dir=str(place), root=str(ROOT))
         if req['files']:
             try:
                 unpack(Arriving(lease), job / 'src')
@@ -451,16 +477,17 @@ def job_main(req):
         (job / 'start').touch()
         end = {}
         try:
-            end['code'] = execute(job, req, go, lease)
+            end['code'] = execute(job, place, req, go, lease)
         except TimeLimit:
             end['why'] = f"stopped after {go['limit'] / 3600:g} hours; --hours allows more"
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             end['why'] = str(error)
         lease.deadline = None
-        top, names = job / go['cwd'], go['fetch']
+        top, names = place / go['cwd'], go['fetch']
         os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps(end).encode() + b'\n')
         if names:
-            pack(Leaving(lease), top, names, follow=True)
+            left = []
+            pack(Leaving(lease), results(top, names, left), left=left)
         if go.get('keep'):
             kept = True
             place = ROOT / 'kept' / job.name
@@ -508,7 +535,7 @@ def ready_main(req):
         held = hold(job / 'lock')
         (job / 'job.json').write_text(json.dumps(dict(kind='check', mem=0, env=req['env'], omp=None, what='check')))
     try:
-        variables, failed = environment(job, req), []
+        variables, failed = environment(job, job, req), []
         for name, line in req['checks'].items():
             result = subprocess.run(['bash', '-ec', line], cwd=job / 't', env=variables, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

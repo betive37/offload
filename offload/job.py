@@ -114,7 +114,7 @@ class Beat:
         with self.lock:
             channel.write(json.dumps(message).encode())
 
-    def files(self, channel, top, names, look):
+    def files(self, channel, top, names):
         """Copy these files into the job; returns when they are all there."""
         beat = self
 
@@ -127,8 +127,9 @@ class Beat:
                 return len(data)
         channel.answer = None
         try:
-            for name, why in pack(Frames(), top, names, look):
-                note(f'not copied: {name}: {why}')
+            left = pack(Frames(), [(name, os.path.join(top, name)) for name in names])
+            if left:   # a test that is missing there would not fail
+                raise ValueError('nothing was run, because these could not be copied: ' + '; '.join(f'{name}: {why}' for name, why in left[:20]))
             self.send(channel, 0)
         except BrokenPipeError:
             pass   # the reason is in the answer
@@ -222,7 +223,6 @@ class Job:
     def __init__(self, kind, mem, what, argv, cwd):
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
         self.tree = None      # (local folder, [names below it]) to copy to src/
-        self.look = None      # called with (name, data) for all that is about to be sent; raises to stop
         self.fetch = []       # names below cwd to bring back
         self.into = None      # local folder for them, where nothing has their names yet
         self.sink = None      # io.BytesIO: where output goes instead of our stdout
@@ -257,13 +257,13 @@ def send(job, arch=None, server=None, tell=True):
         channel = find_seat(names, table, request, beat, tell)
         seat, target = channel.seat, table[channel.name]
         if tell:
-            note(f"{channel.name}:{seat['dir']} {shlex.join(job.argv)[:200]}")
+            note(f"{channel.name}:{seat['dir']} {job.what}")
         go = dict(argv=job.argv, cwd=job.cwd, limit=job.limit, keep=job.keep, install=job.install, fetch=job.fetch)
         try:
             if request['size'] >= 200:
                 note(f"copying {request['size']} MB; if that is a build folder, ignore it in Git")
             if job.tree:
-                beat.files(channel, *job.tree, job.look)
+                beat.files(channel, *job.tree)
             if job.before:
                 job.before(channel, target, go)
         except (OSError, ValueError, sp.SubprocessError) as error:

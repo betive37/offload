@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import re
@@ -38,9 +39,6 @@ def result_path(text):
 
 
 def run(args):
-    keys = tree.keys('.')
-    if any(key in os.fsencode(word) for word in args for key in keys):   # before anything that quotes them
-        raise ValueError("the command holds one of this account's keys; nothing was sent")
     options = argparse.ArgumentParser(prog='offload run', usage='offload run [options] -- <command>')
     options.add_argument('--get', action='append', default=[], metavar='PATH', type=result_path, help='bring this file or folder back, into a new folder below offload-results/ (repeatable)')
     options.add_argument('--mem', type=gigabytes, metavar='GB', help='memory to reserve (cargo 4, other 1.5)')
@@ -64,17 +62,14 @@ def run(args):
         workspace = Path(os.environ['OFFLOAD_WORKSPACE']).resolve()
         if workspace.is_relative_to(root):
             root = workspace
-    files = list(tree.manifest(root))
+    files, kept = tree.chosen(root)
     if not files:
         raise ValueError(f'Git knows no files in {root}')
+    if kept:
+        note('not sent:', ', '.join(kept[:10]) + ', ...' * (len(kept) > 10))
     kind = 'cargo' if argv[0] == 'cargo' else 'run'
     job = Job(kind, ns.mem or MEMORY[kind], argv[0], argv, str(Path('src') / cwd.relative_to(root)))
-    job.tree = root, [os.fsdecode(f) for f in files]
-
-    def look(name, data):
-        if any(key in data for key in keys):
-            raise ValueError(f"{name or 'the name of a file'} holds one of this account's keys; nothing was run. Let Git ignore it, or take the key out")
-    job.look = look
+    job.tree = root, files
     job.size = tree.size(root, files)
     job.limit, job.keep = ns.hours * 3600, ns.keep
     job.install = argv[0] in ('npm', 'bun') and argv[1:2] not in (['ci'], ['install'], ['i'])
@@ -82,7 +77,8 @@ def run(args):
         # Always a new folder, which Git ignores: what is here already is never touched.
         results = cwd / 'offload-results'
         results.mkdir(exist_ok=True)
-        (results / '.gitignore').write_text('*\n')
+        with contextlib.suppress(FileExistsError), open(results / '.gitignore', 'x') as ignore:
+            ignore.write('*\n')
         job.fetch, job.into = ns.get, Path(tempfile.mkdtemp(dir=results, prefix=time.strftime('%m%d-%H%M%S-')))
         job.into.chmod(0o755)
         try:

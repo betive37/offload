@@ -18,7 +18,7 @@ import tempfile
 import threading
 import urllib.request
 
-from . import login, tree
+from . import login
 from .config import MEMORY, SSH, servers
 from .job import Job, Lost, Unavailable, note, send
 from .prepare import prepare_omp
@@ -32,7 +32,7 @@ READING = {'read', 'grep', 'glob', 'find', 'bash'}
 VALUES = {'--mode', '--model', '--tools', '--thinking', '--system-prompt', '--append-system-prompt', '--session-dir', '--cwd', '--max-time'}
 WITHOUT = {'--no-skills', '--no-context-files', '--no-extensions', '--no-lsp', '--no-rules'}
 SWITCHES = WITHOUT | {'-p', '--print', '--no-tools', '--no-title', '--no-session'}
-JOB = '\0job\0'   # stands for the job's folder until it is known
+JOB, ROOT = '\0job\0', '\0root\0'   # stand for the job's folder and the one of this tool there until they are known
 
 NOTE = '''Your tools work on the machine {host} in the folder {cwd}; relative paths start there. What is said elsewhere about the
 workstation and the current folder is about another machine, where only this program runs.'''
@@ -63,7 +63,7 @@ def parse(argv):
         elif word in SWITCHES:
             options['-p' if word == '--print' else word] = True
         elif word.startswith(('-', '@')):
-            raise Stay(f'argument {word[:40]}')
+            raise Stay('argument ' + re.match('--?[a-z-]*|@', word)[0])   # no more of it than its name
         else:
             messages.append(word)
     if not options.get('--model', '').startswith(PROVIDERS):
@@ -94,8 +94,6 @@ def add(options, text):
 
 def plan(argv, stdin):
     """(job, where its tools work or None), or Stay."""
-    if any(key in text for text in (stdin, *map(os.fsencode, argv)) for key in tree.keys('.', *filter(os.path.isdir, (word.removeprefix('--cwd=') for word in argv)))):
-        raise Stay("its text holds one of this account's keys")   # before anything that quotes the arguments
     options, messages = parse(argv)
     job = Job('omp', MEMORY['omp'], f"omp {options['--model']}", [], 'out')
     job.omp, job.limit, job.stdin = local_version(), 24 * 3600, stdin
@@ -104,7 +102,7 @@ def plan(argv, stdin):
         cwd = None
     else:
         if not os.path.isdir(cwd):
-            raise Stay(f'{cwd} is not a folder')
+            raise Stay('its --cwd is not a folder')
         add(options, NOTE.format(host=os.uname().nodename, cwd=cwd))
         options.pop('--no-tools', None)   # omp loads no extension together with it
         options['--extension'] = f'{JOB}/remote.ts'
@@ -113,7 +111,7 @@ def plan(argv, stdin):
         job.fetch, job.into = ['.'], Path(sessions).absolute()
     if options.get('--mode', 'text') == 'text':
         job.sink = io.BytesIO()   # nothing is printed until the end, so a lost run can start again
-    job.argv = [f'{JOB}/../../omp/{job.omp}/omp', *words(options, messages)]
+    job.argv = [f'{ROOT}/omp/{job.omp}/omp', *words(options, messages)]
     return job, cwd
 
 
@@ -132,7 +130,7 @@ class Tools:
         bus = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'bus')
         scope = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=batch-omp.slice', '--'] if bus.exists() else []
         self.child = sp.Popen([*scope, sys.executable, '-I', HERE / 'tools.py'], env={**os.environ, 'XDG_RUNTIME_DIR': str(bus.parent)}, stdin=sp.PIPE, stdout=sp.PIPE, start_new_session=True)
-        setup = dict(cwd=cwd, model=model, word=self.word, keys=[os.fsdecode(k) for k in tree.keys(cwd)])
+        setup = dict(cwd=cwd, model=model, word=self.word)
         self.child.stdin.write(json.dumps(setup).encode() + b'\n')
         self.child.stdin.flush()
         port, self.folder = self.child.stdout.readline().decode().split(maxsplit=1)
@@ -210,11 +208,11 @@ def main(argv):
         def before(channel, server, go):
             nonlocal tunnel
             tunnel = Tunnel(server['ssh'], [login.GATEWAY, *([tools.port] if tools else [])], channel)
-            folder = channel.seat['dir']
-            go['argv'] = [a.replace(JOB, folder) for a in go['argv']]
+            root = channel.seat['root']
+            go['argv'] = [a.replace(JOB, channel.seat['dir']).replace(ROOT, root) for a in go['argv']]
             go['stdin'] = login.encode(job.stdin)
             go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.there[login.GATEWAY])}
-            go['env'] = {'PI_NATIVES_DIR': f'{folder}/../../omp/{job.omp}/natives'}
+            go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives'}
             if tools:
                 threading.Thread(target=tools.watch, args=(channel,), daemon=True).start()
                 go['files']['remote.ts'] = (HERE / 'remote.ts').read_text()

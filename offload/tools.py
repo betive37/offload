@@ -28,8 +28,10 @@ SHOWN = 40_000      # bytes of a command's output, half from each end; omp cuts 
 # As in omp's own shell: a call starts in the same folder every time and takes over variables, functions and aliases
 # from the call that ended last.
 SHELL = '''shopt -s expand_aliases; . /proc/self/fd/{old} 2>/dev/null; cd -- "$2" || exit
-trap '{{ declare -p; declare -f; declare -Fx; alias; shopt -p; }} >/proc/self/fd/{new} 2>/dev/null' EXIT
-eval "$1"'''
+offload_keep() {{ {{ declare -p; declare -f; declare -Fx; alias; shopt -p; }} >/proc/self/fd/{new} 2>/dev/null; }}
+trap offload_keep EXIT
+eval "$1"
+set -- $?; offload_keep; exit $1'''
 QUIET = dict(PAGER='cat', GIT_PAGER='cat', EDITOR='true', GIT_EDITOR='true', GIT_TERMINAL_PROMPT='0', TERM='dumb', NO_COLOR='1')
 
 
@@ -52,36 +54,15 @@ class Gone(Exception):
 
 
 class Desk:
-    def __init__(self, cwd, model, word, keys):
+    def __init__(self, cwd, model, word):
         self.cwd, self.model, self.word = cwd, model, word.encode()
-        self.keys = [os.fsencode(key) for key in keys]   # longest first
         self.folder = Path(tempfile.mkdtemp(prefix='offload-'))
         self.lock, self.live, self.over = threading.Lock(), set(), False
         self.state, self.ran = b'', 0
         self.heavy = threading.Semaphore(2)
 
-    def hide(self, data):
-        """The same bytes, with stars for the keys of this account."""
-        for key in self.keys:
-            if key in data:
-                data = data.replace(key, b'*' * len(key))
-        return data
-
-    def hidden(self, value):
-        """The same for the strings in an answer of omp's own tools, where a long line may have been cut inside a key."""
-        if isinstance(value, str):
-            value = self.hide(value.encode(errors='surrogatepass'))
-            for key in self.keys if b'...' in value else ():
-                for n in range(len(key) - 1, 7, -1):
-                    for part, stars in (key[:n] + b'...', b'*' * n + b'...'), (b'...' + key[-n:], b'...' + b'*' * n):
-                        value = value.replace(part, stars)
-            return value.decode(errors='surrogatepass')
-        if isinstance(value, list):
-            return [self.hidden(v) for v in value]
-        return {k: self.hidden(v) for k, v in value.items()} if isinstance(value, dict) else value
-
     def file(self):
-        """One without a name: what is in it may hold keys, and it is gone with this process."""
+        """One without a name: it is gone with this process, however that ends."""
         return tempfile.TemporaryFile(dir=self.folder)
 
     def command(self, argv, conn, seconds, **options):
@@ -119,26 +100,20 @@ class Desk:
 
     def shown(self, out):
         """Its text; when it is long the two ends of it, and the path of a file with all of it."""
+        size, half = os.fstat(out.fileno()).st_size, SHOWN // 2
         out.seek(0)
-        head = out.read(8 * SHOWN)
-        rest = out.read(8 * SHOWN)
-        text = self.hide(head + rest).decode(errors='replace')
-        if len(text.encode()) <= SHOWN and not out.read(1):
+        if size <= SHOWN and len((text := out.read().decode(errors='replace')).encode()) <= SHOWN:
             return text
-        longest = len(self.keys[0]) if self.keys else 0
-        size, tail = 0, b''
         out.seek(0)
-        with tempfile.NamedTemporaryFile(dir=self.folder, suffix='.log', delete=False) as file:
-            while data := out.read(1 << 20):
-                size += len(data)
-                tail = self.hide(tail + data)   # a key may lie where two pieces meet
-                cut = max(0, len(tail) - max(longest, 4 * SHOWN))
-                file.write(tail[:cut])
-                tail = tail[cut:]
-            file.write(tail)
-        half = SHOWN // 2
-        first = text.encode()[:half].decode(errors='ignore')
-        last = tail.decode(errors='replace').encode()[-half:].decode(errors='ignore')
+        first = out.read(half + 3).decode(errors='replace').encode()[:half].decode(errors='ignore')   # 3: a character cut in two
+        out.seek(max(0, size - half - 3))
+        last = out.read(half + 3).decode(errors='replace').encode()[-half:].decode(errors='ignore')
+        out.seek(0)
+        with self.lock:   # the folder is not removed meanwhile
+            if self.over:
+                raise Gone
+            with tempfile.NamedTemporaryFile(dir=self.folder, suffix='.log', delete=False) as file:
+                shutil.copyfileobj(out, file)
         return f'{first}\n\n[... the middle is left out; all {size} bytes are in {file.name} ...]\n\n{last}'
 
     def bash(self, args, conn):
@@ -172,7 +147,7 @@ class Desk:
         data = Path(name).read_bytes() if os.path.isfile(name) and os.path.getsize(name) <= WHOLE else b'\0'
         if b'\0' in data:
             return self.native('read', args, conn)
-        return dict(name=os.path.normpath(name), rest=path[cut:], data=base64.b64encode(self.hide(data)).decode())
+        return dict(name=os.path.normpath(name), rest=path[cut:], data=base64.b64encode(data).decode())
 
     def native(self, tool, args, conn):
         """One call of omp's own tool, in an omp that ends right after it."""
@@ -186,7 +161,7 @@ class Desk:
         with log:
             if not text:
                 raise RuntimeError(f'{tool} did not answer: {self.shown(log)[-2000:]}')
-        return self.hidden(json.loads(text))
+        return json.loads(text)
 
     def grep(self, args, conn):
         return self.native('grep', args, conn)
@@ -228,7 +203,7 @@ def serve(desk):
             except Gone:
                 return
             except Exception as error:
-                answer = dict(content=[dict(type='text', text=desk.hidden(f'{type(error).__name__}: {error}'))], isError=True)
+                answer = dict(content=[dict(type='text', text=f'{type(error).__name__}: {error}')], isError=True)
             data = json.dumps(answer).encode()
             self.send_response(200)
             self.send_header('content-length', str(len(data)))

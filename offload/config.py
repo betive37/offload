@@ -6,7 +6,7 @@ import tomllib
 HOME = Path(__file__).resolve().parent.parent
 SSH = ['/usr/bin/ssh', '-T', '-oBatchMode=yes', '-oConnectTimeout=15',
        '-oServerAliveInterval=15', '-oServerAliveCountMax=3', '-oForwardAgent=no']
-MEMORY = {'cargo': 4096, 'run': 1536, 'omp': 700}  # MB reserved when the caller names none
+MEMORY = {'cargo': 4096, 'run': 1536, 'omp': 900}  # MB reserved when the caller names none; omp with the files it keeps in memory
 
 
 def servers(path=HOME / 'servers.toml'):

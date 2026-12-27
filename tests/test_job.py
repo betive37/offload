@@ -38,6 +38,15 @@ def test_unknown_command(world):
     assert world.run('run', '--', 'no-such-program')[0] == 127
 
 
+@pytest.mark.skipif(os.getuid() == 0, reason='root reads everything')
+def test_nothing_runs_without_all_of_its_files(world):
+    world.server('one', {'run': 1})
+    (world.tree / 'test_hard.py').write_text('assert False')
+    (world.tree / 'test_hard.py').chmod(0)
+    code, out, err = world.run('run', '--', 'echo', 'passed')
+    assert code == 125 and out == b'' and 'nothing was run' in err and 'test_hard.py: Permission denied' in err
+
+
 def results(folder):
     got, = (p for p in (folder / 'offload-results').iterdir() if p.is_dir())
     return got
@@ -58,6 +67,14 @@ def test_a_missing_result_is_an_error(world):
     code, _, err = world.run('run', '--get', 'nothing', '--', 'true')
     assert code == 125 and 'not brought back: nothing: No such file' in err and 'ended with 0' in err
     assert [p.name for p in (world.tree / 'offload-results').iterdir()] == ['.gitignore']
+
+
+def test_ignore_rules_that_are_here_stay(world):
+    world.server('one', {'run': 1})
+    (world.tree / 'offload-results').mkdir()
+    (world.tree / 'offload-results/.gitignore').write_text('old/\n')
+    world.run('run', '--get', 'b', '--', 'touch', 'b')
+    assert (world.tree / 'offload-results/.gitignore').read_text() == 'old/\n'
 
 
 @pytest.mark.parametrize('path', ['/etc/x', '../x', ''])
@@ -234,23 +251,18 @@ def test_keep(world):
     assert (kept / 'src/made').exists() and list((root / 'j').iterdir()) == []
 
 
-@pytest.mark.parametrize('way', ['file', 'where two pieces meet', 'name', 'link', 'command', 'option', 'bad option'])
-def test_a_key_does_not_leave_with_a_job(world, monkeypatch, way):
-    root = world.server('one', {'run': 1})
-    monkeypatch.setenv('HOME', str(world.folder))
-    (world.folder / 'dev/other').mkdir(parents=True)
-    (world.folder / 'dev/other/.env').write_text('DB_PASSWORD=ab12cd34ef56')
-    key = 'ab12cd34ef56'
-    args = {'command': ['--', 'touch', f'x={key}'], 'option': ['--get', key, '--', 'true'], 'bad option': ['--mem', key, '--', 'true']}.get(way, ['--', 'touch', str(world.folder / 'ran')])
-    if way == 'link':
-        (world.tree / 'l').symlink_to(f'/x/{key}')
-    elif way == 'name':
-        (world.tree / f'n-{key}.txt').touch()
-    elif way not in ('command', 'option', 'bad option'):
-        (world.tree / 'log.txt').write_text(('x' * ((1 << 20) - 5) if 'pieces' in way else '') + f'sent {key}')
-    code, out, err = world.run('run', *args)
-    assert code == 125 and "one of this account's keys" in err and key not in err + out.decode() and not (world.folder / 'ran').exists()
-    until(lambda: not list((root / 'j').iterdir()))
+def test_what_git_would_let_through_but_does_not_go(world):
+    """Settings files by their name, tracked or not, and links that lead out of the tree. The command's own words are in no message."""
+    world.server('one', {'run': 1})
+    for name in ('sub/.env.production', '.envrc', '.envs/a', '.env.example', 'sub/.env.test.example', 'my.env'):
+        (world.tree / name).parent.mkdir(exist_ok=True)
+        (world.tree / name).write_text('A=1')
+    for name, target in {'sub/up': '../my.env', 'sub/out': '../../x', 'abs': str(world.tree / 'my.env'), 'gone': 'none'}.items():
+        (world.tree / name).symlink_to(target)
+    world.git('add', '-f', '.env', 'sub/.env.production', 'abs')
+    code, out, err = world.run('run', '--', 'bash', '-c', 'find . ! -type d; : WORDS')
+    assert code == 0 and set(out.decode().split()) == {'./.gitignore', './my.env', './.env.example', './sub/.env.test.example', './sub/new.txt', './sub/up', './gone'}
+    assert err.splitlines()[0] == '[offload] not sent: .env, .envrc, .envs/a, abs, sub/.env.production, sub/out' and 'WORDS' not in err
 
 
 def test_a_sender_killed_while_copying_leaves_nothing(world):

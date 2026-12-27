@@ -1,6 +1,7 @@
 """Model runs: which ones leave, that their tools work here, and that everything else runs here as before."""
 import base64
 import contextlib
+import glob
 import http.server
 import json
 import os
@@ -12,6 +13,7 @@ import threading
 import pytest
 
 from conftest import HOME, World, until
+from offload.config import env_name
 from test_job import supervisor
 
 READ = ['-p', '--model', 'anthropic/claude-x:high', '--no-skills', '--no-context-files', '--no-extensions', '--no-lsp', '--no-rules']
@@ -100,17 +102,39 @@ def test_a_review_leaves_and_its_tools_work_here(home):
     assert list((home.root / 'j').iterdir()) == []
 
 
-def test_a_review_that_prints_the_keys_of_this_account_shows_the_server_stars(home):
-    """Also the ones in omp's own settings, whichever tool it uses."""
-    settings = home.folder / '.omp19/agent/models.yml'
-    settings.parent.mkdir(parents=True)
-    settings.write_text('providers:\n  a:\n    apiKey: "sk-0123456789abcdefghij"\n')
-    (home.repo / '.env').write_text('SOME_API_KEY=9876543210zyxwvutsrq\n')
-    home.does(f"""call bash '{{"command":"cat {settings} .env; exit 1"}}'; call read '{{"path":"{settings}"}}'; call read '{{"path":".env"}}' """)
-    out = omp(home, *REVIEW, '--session-dir', str(home.folder / 'sessions'), '--cwd', str(home.repo), 'x')[1]
-    answers = [json.loads(line) for line in out.splitlines() if line.startswith(('{"content"', '{"name"'))]
-    shown = answers[0]['content'][0]['text'] + ''.join(base64.b64decode(a['data']).decode() for a in answers[1:])
-    assert shown.count('*' * 20) == 4 and '0123456789' not in shown and '9876543210' not in shown
+def in_memory():
+    return set(glob.glob('/dev/shm/offload-*'))
+
+
+def test_the_files_of_a_run_are_in_memory_only_and_private(home):
+    """What its tools show is in its session record. Nothing of the run may lie on the server's disk."""
+    before = in_memory()
+    home.does("""call bash '{"command":"echo sh''own"}' >>"$out/s.jsonl"; pwd; stat -c %a ../; echo "$HOME $TMPDIR"; grep -rl shown """ + f'"$out" {home.root}/j {home.root}/queue')
+    record = home.folder / 'sessions'
+    out = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), 'x')[1].splitlines()
+    place = next(line for line in out if line.startswith('/dev/shm/offload-')).removesuffix('/out')
+    assert out[-3:] == ['700', f'{place}/home {place}/t', f'{place}/out/s.jsonl'] and 'shown' in (record / 's.jsonl').read_text()
+    assert in_memory() == before and list((home.root / 'j').iterdir()) == []
+
+
+def test_a_run_that_fills_the_memory_ends_and_starts_again_here(home):
+    before = in_memory()
+    home.does('head -c 201M /dev/zero >"$HOME/big"; sleep 1000')
+    code, out, err = omp(home, *TALK, 'x')
+    assert (code, out) == (9, 'HERE 1 \n') and 'more than 200 MB of memory' in err and in_memory() == before
+
+
+def test_what_a_dead_supervisor_left_in_memory_is_removed(home):
+    before = in_memory()
+    left = home.root / 'j' / f'dead{os.getpid():04x}'[-8:]
+    left.mkdir()
+    (left / 'lock').touch()
+    (left / 'job.json').write_text(json.dumps(dict(kind='omp', mem=1, env=env_name(), omp='1.2.3', what='x')))
+    place = Path(f'/dev/shm/offload-{left.name}')
+    (place / 'out').mkdir(parents=True)
+    (place / 'out/s.jsonl').write_text('record')
+    sleeper = sp.Popen(['env', '-i', 'sleep', '1000'], cwd=place)   # has cleared its environment
+    assert omp(home, *TALK, 'x')[0] == 4 and sleeper.wait(5) == -signal.SIGKILL and in_memory() == before and not left.exists()
 
 
 @pytest.mark.parametrize('args, why', [
@@ -119,7 +143,7 @@ def test_a_review_that_prints_the_keys_of_this_account_shows_the_server_stars(ho
     ([a for a in TALK if a != '--no-rules'] + ['x'], '--no-rules'),
     ([*READ, '--no-tools', 'x'], 'default folder'),
     ([*TALK, '--tools', 'read,write', 'x'], 'change files'),
-    ([*TALK, '@picture.png'], '@picture.png'),
+    ([*TALK, '@picture.png'], 'argument @'),
     ([*TALK, '--resume', 'x'], '--resume'),
     ([*TALK, '--system-prompt', '/etc/hostname', 'x'], 'names a file'),
     ([*READ, '--no-session', 'x'], 'does not name its tools'),
@@ -130,20 +154,10 @@ def test_other_runs_stay_here(home, args, why):
     assert (code, out) == (9, 'HERE 1 text\n') and why in err
 
 
-@pytest.mark.parametrize('args, stdin', [(['the key 0123456789abcdefghij!'], b''), (['x'], b'0123456789abcdefghij'), (['--other=0123456789abcdefghij'], b''),
-                                         (['--append-system-prompt', '0123456789abcdefghij', 'x'], b''), (['@0123456789abcdefghij'], b'')])
-def test_a_text_with_a_key_stays_here(home, args, stdin):
-    (home.repo / '.env').write_text('EMPTY_KEY=\nSOME_API_KEY="0123456789abcdefghij"\nMODEL=claude-opus-with-a-long-name\n')
-    code, _, err = omp(home, *TALK, *args, stdin=stdin)
-    assert code == 9 and 'holds one of' in err and '0123456789' not in err
-    assert omp(home, *TALK, 'claude-opus-with-a-long-name')[::2] == (4, '')
-
-
-def test_a_key_from_deep_in_the_folder_of_the_review_keeps_it_here(home):
-    deep = home.repo / 'a/b/c/d/e'
-    deep.mkdir(parents=True)
-    (deep / '.env').write_text('SOME_API_KEY=0123456789abcdefghij')
-    assert omp(home, *REVIEW, '--no-session', f'--cwd={home.repo}', 'the key 0123456789abcdefghij')[0] == 9
+def test_no_part_of_a_prompt_is_in_a_message(home):
+    for word in ('- first point: WORDS', '--other=WORDS', '@WORDS'):
+        code, _, err = omp(home, *TALK, word)
+        assert code == 9 and 'argument ' in err and 'WORDS' not in err
 
 
 def running(home):

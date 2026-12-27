@@ -14,7 +14,7 @@ import pytest
 
 from conftest import HOME, until
 
-KEY, WORD = '0123456789abcdefghij', 'open-sesame'
+WORD = 'open-sesame'
 # Stands in for omp here: answers as native.ts does, or as `omp find` does.
 OMP = '''#!/usr/bin/python3
 import json, os, sys
@@ -22,10 +22,10 @@ if sys.argv[1] == 'find':
     print(sys.argv[2:]); sys.exit()
 tool, args, cwd, answer = json.loads(os.environ['OFFLOAD_CALL'])
 if args.get('path') != 'silent':
-    text = f'{tool} {args} {cwd} KEY and cut: KEYFRONT... ...KEYBACK'
-    open(answer, 'w').write(json.dumps(dict(content=[dict(type='text', text=text)], details=dict(meta=dict(limits=dict(resultLimit=200)), shown='KEY'))))
+    text = f'{tool} {args} {cwd}'
+    open(answer, 'w').write(json.dumps(dict(content=[dict(type='text', text=text)], details=dict(meta=dict(limits=dict(resultLimit=200)), shown='x'))))
 os.kill(os.getpid(), 9)
-'''.replace('KEYFRONT', KEY[:15]).replace('KEYBACK', KEY[5:]).replace('KEY', KEY)
+'''
 
 
 class Helper:
@@ -39,7 +39,7 @@ class Helper:
         omp.chmod(0o755)
         self.child = sp.Popen([sys.executable, '-I', HOME / 'offload/tools.py'], stdin=sp.PIPE, stdout=sp.PIPE, start_new_session=True,
                               env={**os.environ, 'HOME': str(tmp_path), 'TMPDIR': str(self.tmp)})
-        self.child.stdin.write(json.dumps(dict(cwd=str(self.folder), model='m/x', word=WORD, keys=[KEY])).encode() + b'\n')
+        self.child.stdin.write(json.dumps(dict(cwd=str(self.folder), model='m/x', word=WORD)).encode() + b'\n')
         self.child.stdin.flush()
         port, folder = self.child.stdout.readline().split()
         self.port, self.place = int(port), Path(folder.decode())
@@ -183,10 +183,10 @@ def test_text_files_go_as_they_are_and_the_rest_is_read_here(helper):
 def test_an_answer_of_omps_own_tools_comes_whole(helper):
     """omp says from the details that something was left out."""
     for tool, args in (('grep', dict(pattern='x')), ('glob', dict(path='*')), ('read', dict(path='.'))):
-        assert helper.call(tool, **args)['details'] == dict(meta=dict(limits=dict(resultLimit=200)), shown='*' * len(KEY))
+        assert helper.call(tool, **args)['details'] == dict(meta=dict(limits=dict(resultLimit=200)), shown='x')
 
 
-@pytest.mark.parametrize('unit, count', [('x\n', 30000), ('\uac00\ub098\ub2e4\n', 9000), ('\uac00', 40000), ('y', 700000), ('\uac00\n', 400000)])
+@pytest.mark.parametrize('unit, count', [('x\n', 30000), ('\u00e9x', 9000 * 2), ('a\U0001f600', 9000), ('\uac00\ub098\ub2e4\n', 9000), ('\uac00', 40000), ('y', 700000), ('\uac00\n', 400000)])
 def test_long_output_is_cut_once_and_says_so(helper, unit, count):
     """Below the 50 KB at which omp would cut again."""
     text = unit * count
@@ -198,28 +198,14 @@ def test_long_output_is_cut_once_and_says_so(helper, unit, count):
     assert f'all {len(text.encode())} bytes' in shown
 
 
-def test_keys_of_this_account_are_blanked(helper):
-    (helper.folder / 'env').write_text(f'\u00e9 {KEY}\n')
-    assert base64.b64decode(helper.call('read', path='env')['data']).decode() == f'\u00e9 {"*" * 20}\n'
-    for tool, args in (('grep', dict(pattern=KEY)), ('glob', dict(path=KEY)), ('read', dict(path=f'{KEY}/none')), ('find', dict(query=KEY)), ('bash', dict(command=f'echo {KEY} >&2; exit 3')), (KEY, {})):
-        answer = json.dumps(helper.call(tool, **args))
-        assert KEY[:9] not in answer and KEY[-9:] not in answer and '*' * 20 in answer, tool
-    # Also where the middle of a long output begins and ends, where pieces of it meet, and in the file with all of it.
-    for before in (19990, 100000, 319990, (1 << 20) - 10, (1 << 20) - 80010):
-        text = helper.text('bash', command=f"head -c {before} /dev/zero | tr '\\0' x; cat env; head -c {before} /dev/zero | tr '\\0' x")
-        whole = open(text.partition('bytes are in ')[2].partition(' ...]')[0]).read()
-        assert '0123' not in text + whole and 'ghij' not in text + whole and len(whole) == 2 * before + 23 and '*' * 20 in whole
-    assert KEY not in json.dumps(helper.call('bash', command=5, note=KEY))
-
-
-def test_output_with_a_key_is_in_no_file_that_has_a_name(helper):
+def test_output_is_in_no_file_that_has_a_name(helper):
     """Not even while the command runs: this process may be killed at any time."""
     fifo = helper.folder / 'fifo'
     os.mkfifo(fifo)
-    conn = helper.ask('bash', command=f'echo {KEY}; X={KEY}; echo up >{fifo}; read x <{fifo}')
+    conn = helper.ask('bash', command=f'echo shown; echo up >{fifo}; read x <{fifo}')
     assert open(fifo).readline() == 'up\n' and list(helper.place.iterdir()) == []
     fifo.write_text('go\n')
-    assert '*' * 20 in conn.getresponse().read().decode() and list(helper.place.iterdir()) == []
+    assert 'shown' in conn.getresponse().read().decode() and list(helper.place.iterdir()) == []
 
 
 def test_calls_leave_no_open_files(helper):
@@ -252,3 +238,12 @@ h = Helper(Path({str(tmp_path)!r})); c = h.ask('bash', command='echo $$ >{fifo};
     owner.wait()
     assert pipe.read() == '' and not alive(pid)
     until(lambda: list((tmp_path / 'tmp').iterdir()) == [])
+
+
+@pytest.mark.parametrize('first', ['var=second', 'var=second; trap "echo cleaned" EXIT', 'var=second; false', 'var=second; exit 3'])
+def test_what_a_call_leaves_is_there_for_the_next(tmp_path, first):
+    helper = Helper(tmp_path)
+    helper.call('bash', command='var=first')
+    helper.call('bash', command=first)
+    assert helper.text('bash', command='echo "$var"') == 'second'
+    helper.close()

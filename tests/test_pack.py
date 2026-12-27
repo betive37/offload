@@ -1,12 +1,12 @@
 """What comes over in one stream: every kind of thing, asked for by its name or with the folder it is in."""
 import io
-from itertools import product
+from itertools import permutations, product
 import os
 import tarfile
 
 import pytest
 
-from offload.pack import pack, unpack
+from offload.pack import pack, results, unpack
 
 KINDS = {
     'file': lambda p: p.write_text('text'), 'empty': lambda p: p.touch(), 'program': lambda p: (p.touch(), p.chmod(0o755)),
@@ -49,7 +49,8 @@ def test_every_kind_of_result(tmp_path, kind, asked):
     here.mkdir()
     KINDS[kind](there / 'out/it')
     stream = io.BytesIO()
-    pack(stream, there, ['out/it' if asked == 'by name' else 'out'], follow=True)
+    left = []
+    pack(stream, results(there, ['out/it' if asked == 'by name' else 'out'], left), left=left)
     stream.seek(0)
     left = unpack(stream, here)
     expected, reported = table(kind, asked)
@@ -61,7 +62,7 @@ def test_every_kind_of_result(tmp_path, kind, asked):
 def test_a_stream_that_was_cut_is_noticed_wherever_that_was(tmp_path):
     (tmp_path / 'f').write_bytes(os.urandom(3000))
     stream = io.BytesIO()
-    pack(stream, tmp_path, ['f'])
+    pack(stream, [('f', tmp_path / 'f')])
     whole = stream.getvalue()
     for cut in range(0, len(whole), 97):
         with pytest.raises((OSError, EOFError, tarfile.TarError)):   # what the callers expect
@@ -70,6 +71,44 @@ def test_a_stream_that_was_cut_is_noticed_wherever_that_was(tmp_path):
 
 
 def test_a_file_that_shrinks_meanwhile_is_no_short_file(tmp_path):
-    (tmp_path / 'f').write_bytes(b'x' * (3 << 20))
+    (tmp_path / 'f').write_bytes(os.urandom(3 << 20))
+
+    class Out(io.BytesIO):
+        def write(self, data):
+            if len(data) > 1000:   # the first piece of it, not a header
+                os.truncate(tmp_path / 'f', 10)
+            return super().write(data)
     with pytest.raises(OSError):
-        pack(io.BytesIO(), tmp_path, ['f'], lambda name, data: os.truncate(tmp_path / 'f', 10))
+        pack(Out(), [('f', tmp_path / 'f')])
+
+
+def test_each_thing_comes_once_and_what_was_named_wins(tmp_path):
+    """Every set of names, in every order: a link that was named is what it leads to, also when its folder was named."""
+    there = tmp_path / 'there'
+    (there / 'out/1').mkdir(parents=True)
+    (there / 'out/1/f').write_text('text')
+    (there / 'out/latest').symlink_to('1')
+    for number, names in enumerate(names for size in range(1, 5) for names in permutations(['.', 'out', 'out/latest', 'out/1/f', 'out/'], size)):
+        listed = [name for name, _ in results(there, names, [])]
+        assert len(listed) == len(set(listed)), names
+        stream = io.BytesIO()
+        pack(stream, results(there, names, []))
+        stream.seek(0)
+        assert unpack(stream, tmp_path / str(number)) == []
+        got = shape(tmp_path / str(number) / 'out')
+        whole = {'.', 'out', 'out/'} & set(names)
+        assert got.get('latest') == ({'f': ('text', False)} if 'out/latest' in names else 'link to 1' if whole else None), names
+        assert ('1' in got) == bool(whole or 'out/1/f' in names), names
+
+
+def test_the_folder_it_goes_to_stays_as_it_is(tmp_path):
+    there, here = tmp_path / 'there', tmp_path / 'here'
+    (there / 'private').mkdir(parents=True)
+    (there / 'private').chmod(0o700)
+    here.mkdir(mode=0o700)
+    os.utime(here, (1, 1))
+    stream = io.BytesIO()
+    pack(stream, results(there, ['.'], []))
+    stream.seek(0)
+    unpack(stream, here)
+    assert here.stat().st_mode & 0o777 == 0o700 == (here / 'private').stat().st_mode & 0o777
