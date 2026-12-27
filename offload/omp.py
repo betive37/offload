@@ -43,6 +43,10 @@ they made may be there.'''
 class Stay(Exception):
     """This run belongs on this machine; the message says why."""
 
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 def local_version():
     return sp.check_output([LOCAL, '--version'], text=True).strip().removeprefix('omp/')
@@ -56,29 +60,29 @@ def parse(argv):
         name, equals, value = word.partition('=')
         if name in VALUES:
             if not equals and not rest:
-                raise Stay(f'{name} has no value')
+                raise Stay('value', f'{name} has no value')
             if name in options:
-                raise Stay(f'{name} is given twice')
+                raise Stay('duplicate', f'{name} is given twice')
             options[name] = value if equals else rest.pop(0)
         elif word in SWITCHES:
             options['-p' if word == '--print' else word] = True
         elif word.startswith(('-', '@')):
-            raise Stay(f'argument {len(argv) - len(rest)} is not one it knows')   # never what was written
+            raise Stay('argument', f'argument {len(argv) - len(rest)} is not one it knows')   # never what was written
         else:
             messages.append(word)
     if not options.get('--model', '').startswith(PROVIDERS):
-        raise Stay('the model is not one the gateway serves')
+        raise Stay('provider', 'the model is not one the gateway serves')
     if missing := sorted(WITHOUT - options.keys()):
-        raise Stay(f'without {missing[0]} it uses files of this machine')
+        raise Stay(missing[0][5:].replace('-', '_'), f'without {missing[0]} it uses files of this machine')
     if '--no-session' not in options and '--session-dir' not in options:
-        raise Stay('its session record belongs in the default folder')
+        raise Stay('session', 'its session record belongs in the default folder')
     for name in ('--system-prompt', '--append-system-prompt'):
         if len(options.get(name, '')) < 4096 and os.path.exists(options.get(name, '')):
-            raise Stay(f'{name} names a file')
+            raise Stay('prompt_file', f'{name} names a file')
     if '--no-tools' not in options:   # then settings and plugins add to the tools it names
-        raise Stay('without --no-tools it has more tools than it names')
+        raise Stay('extra_tools', 'without --no-tools it has more tools than it names')
     if not set(filter(None, options.get('--tools', '').split(','))) <= READING:
-        raise Stay('its tools can change files')
+        raise Stay('write_tools', 'its tools can change files')
     return options, messages
 
 
@@ -101,10 +105,10 @@ def plan(argv, stdin):
     if not options.get('--tools'):
         cwd = None
     elif not tools_here():
-        raise Stay('runs with tools are turned off in servers.toml')
+        raise Stay('tools_off', 'runs with tools are turned off in servers.toml')
     else:
         if not os.path.isdir(cwd):
-            raise Stay('its --cwd is not a folder')
+            raise Stay('cwd', 'its --cwd is not a folder')
         add(options, NOTE.format(host=os.uname().nodename, cwd=cwd))
         options.pop('--no-tools', None)   # omp loads no extension together with it
         options['--extension'] = f'{JOB}/remote.ts'
@@ -195,7 +199,7 @@ def gateway_answers():
     try:
         urllib.request.urlopen(f'http://127.0.0.1:{login.GATEWAY}/healthz', timeout=5).close()
     except OSError:
-        raise Stay('the login gateway is not running') from None
+        raise Stay('gateway', 'the login gateway is not running') from None
 
 
 def install(version):
@@ -211,7 +215,7 @@ def compaction():
     return found[0] if found else ''
 
 
-def main(argv):
+def main(argv, log):
     stdin = b'' if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
     tunnel = tools = None
     try:
@@ -238,13 +242,13 @@ def main(argv):
         job.before = before
 
         def run():
-            code = send(job, tell=False)
+            code = send(job, log, tell=False)
             if tools and tools.child.poll() is not None:
-                raise Lost('the helper for its tools ended early')
+                raise Stay('helper', 'the helper for its tools ended early')
             if tools and not tools.begun():
-                raise Lost('omp did not take the tools of offload there')
+                raise Stay('extension', 'omp did not take the tools of offload there')
             if code == 137:
-                raise Lost('omp was killed there')
+                raise Stay('killed', 'omp was killed there')
             if job.sink:
                 put(sys.stdout.buffer, job.sink.getvalue())
             return code
@@ -253,13 +257,17 @@ def main(argv):
             tools = Tools(cwd, parse(argv)[0]['--model']) if cwd else None
             return run()
         except Unavailable as error:
-            if 'is not installed' not in str(error) or not install(job.omp):
+            if 'is not installed' not in str(error):
                 raise
+            with log.timing('prepare'):
+                if not install(job.omp):
+                    raise
             return run()
     except Exception as error:   # whatever is wrong with sending it, it can still run here
         # In JSON mode a lost run may have printed events. The run here prints its own after them, as when omp tries
         # again by itself; readers take the last answer.
         note(f'runs here: {error or repr(error)}')
+        reason = error.reason if isinstance(error, Stay) else {Unavailable: 'unavailable', Lost: 'lost'}.get(type(error), 'setup')
         if tunnel:
             tunnel, _ = None, tunnel.close()
         if tools:
@@ -280,4 +288,5 @@ def main(argv):
     if not (sys.stdin and sys.stdin.isatty()):
         os.dup2(back.fileno(), 0)
     os.environ['OFFLOAD_LOCAL'] = '1'
+    log.local(reason)
     os.execv(WRAPPER, [str(WRAPPER), *argv])

@@ -290,7 +290,10 @@ def test_nothing_depends_on_what_the_command_is(argv, world, monkeypatch):
     sent = []
     monkeypatch.setattr(cli, 'send', lambda job, *_: sent.append(job) or 0)
     monkeypatch.chdir(world.tree)
-    assert cli.run(['--', *argv]) == 0 == cli.run(['--install', '--mem', '1', '--', *argv])
+    monkeypatch.setattr(sys, 'argv', ['offload', 'run', '--', *argv])
+    assert cli.main() == 0
+    monkeypatch.setattr(sys, 'argv', ['offload', 'run', '--install', '--mem', '1', '--', *argv])
+    assert cli.main() == 0
     assert [(job.kind, job.mem, job.install, job.what, job.argv) for job in sent] == [('run', 4096, False, 'tree', argv), ('run', 1024, True, 'tree', argv)]
 
 

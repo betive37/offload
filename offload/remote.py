@@ -274,9 +274,9 @@ def seat(req, lease):
                 if not why:
                     total, free = memory()
                     ask = [(r['kind'], r['mem']) for r in running]
-                    verdict, why = admit(req['server'], req, disk(), total, free, ask, ahead)
-                    if why.startswith('memory') and verdict == 'wait':  # a closer look, only for the one whose turn it is
-                        verdict, why = admit(req['server'], req, disk(), total, free + used(running), ask, ahead)
+                    verdict, why, cause = admit(req['server'], req, disk(), total, free, ask, ahead)
+                    if cause == 'memory':  # a closer look, only for the one whose turn it is
+                        verdict, why, cause = admit(req['server'], req, disk(), total, free + used(running), ask, ahead)
                 if verdict == 'seat':
                     # Keep room for test sockets under TMPDIR (107 bytes on Linux).
                     job = Path(tempfile.mkdtemp(prefix='', dir=JOBS))
@@ -289,7 +289,7 @@ def seat(req, lease):
                 return None
             if why.partition(':')[0] != told:
                 told = why.partition(':')[0]
-                say(state='wait', why=why)
+                say(state='wait', why=why, cause=cause)
             lease.wait(1)
     finally:
         if lock:
@@ -378,7 +378,7 @@ def fits(place):
         raise ValueError(f'its files take more than {ROOM} MB of memory')
 
 
-def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
+def run(command, cwd, env, lease, stdin=None, stdout=None, place=None, end=None):
     """`place`: its files are in memory there."""
     lease.wait(0)
     # When memory really runs out the kernel should take this job, not the experiment next to it.
@@ -393,9 +393,14 @@ def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
         if not isinstance(error, FileNotFoundError):
             raise ValueError(why) from None
         note(why)
+        if end is not None:
+            end['not_started'] = True
         return 127
     finally:
         score.write_text(before)
+    started = time.monotonic_ns()
+    if end is not None:
+        end['started'] = started
     try:
         # A restarted service may check its old PID immediately. Wake on SIGCHLD so adopted zombies don't look like
         # live owners until a poll.
@@ -417,6 +422,8 @@ def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
             fits(place)   # what it wrote last
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:
+        if end is not None:
+            end['execute'] = time.monotonic_ns() - started
         # A second interrupt must not cut the TERM -> KILL -> reap sequence short.
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         try:
@@ -434,7 +441,7 @@ def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def execute(job, place, req, go, lease):
+def execute(job, place, req, go, lease, end):
     """The command's exit code. Raises when that is not what ended it."""
     cwd = place / go['cwd']
     if not cwd.resolve().is_relative_to(place):
@@ -461,7 +468,7 @@ def execute(job, place, req, go, lease):
     with tempfile.TemporaryFile(dir=place) as stdin:
         stdin.write(base64.b64decode(go.get('stdin', '')))
         stdin.seek(0)
-        return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin, place=place if req['omp'] else None)
+        return run([program or argv[0], *argv[1:]], cwd, env, lease, stdin=stdin, place=place if req['omp'] else None, end=end)
 
 
 def job_main(req):
@@ -485,13 +492,14 @@ def job_main(req):
             say(state='files')
         go = lease.message()
         (job / 'start').touch()
-        end = {}
+        end, preparing = {}, time.monotonic_ns()
         try:
-            end['code'] = execute(job, place, req, go, lease)
+            end['code'] = execute(job, place, req, go, lease, end)
         except TimeLimit:
             end['why'] = f"stopped after {go['limit'] / 3600:g} hours; --hours allows more"
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             end['why'] = str(error)
+        end['prepare'] = end.pop('started', time.monotonic_ns()) - preparing
         lease.deadline = None
         top, names = place / go['cwd'], go['fetch']
         os.write(1, f"\0offload:{req['mark']}:".encode() + json.dumps(end).encode() + b'\n')

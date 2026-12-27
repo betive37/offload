@@ -1,4 +1,5 @@
 """The stand-in commands and the channel out of agy's sandbox. `offload run` itself is replaced by an echo."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 import pytest
 
 from conftest import HOME, until
+from offload.runlog import directory
 
 ECHO = '#!/bin/sh\necho "SENT $OFFLOAD_WORKSPACE|$PWD|$*"\nexit 5\n'
 
@@ -31,15 +33,15 @@ def copy(monkeypatch):
     (tmp_path / '.config').mkdir()
     (tmp_path / 'work/sub').mkdir(parents=True)
     monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setenv('PATH', f'{real}:/usr/bin:/bin')
+    monkeypatch.setenv('PATH', f"{real}:/usr/bin:/bin:{os.environ['PATH']}")
     monkeypatch.chdir(tmp_path)
     yield tmp_path
     shutil.rmtree(tmp_path)
 
 
 def agy(copy, *args, **kwargs):
-    code = f'import sys; sys.path.insert(0, {str(copy / "package")!r}); from offload.agy import main; sys.exit(main(sys.argv[1:]))'
-    return sp.Popen([sys.executable, '-c', code, *map(str, args)], stdout=sp.PIPE, stderr=sp.PIPE, text=True, **kwargs)
+    code = f'import sys; sys.path.insert(0, {str(copy / "package")!r}); from offload.cli import main; sys.exit(main())'
+    return sp.Popen([sys.executable, '-c', code, 'agy', *map(str, args)], stdout=sp.PIPE, stderr=sp.PIPE, text=True, **kwargs)
 
 
 @pytest.mark.parametrize('line, out, code', [
@@ -61,6 +63,8 @@ def test_the_channel_of_an_agy_run(copy):
     work = copy / 'work'
     assert out.splitlines() == [f'SENT {work}|{work}/sub|run -- pytest -q', '5', 'LOCAL x.py', '125']
     assert 'not a workspace' in err and list((copy / '.local/bin/offload-agy').iterdir()) == []
+    rows = [json.loads(line) for path in directory().glob('*.jsonl') for line in path.read_text().splitlines()]
+    assert [r['exit'] for r in rows if r['kind'] == 'shim' and r['state'] == 'end'] == [125]
 
 
 def test_the_folder_of_a_killed_run_is_removed_and_a_live_one_kept(copy):
@@ -100,3 +104,26 @@ def test_a_refusal_names_no_value(copy, line, where):
     child = agy(copy, 'bash', '-c', line)
     err = child.communicate()[1]
     assert child.returncode == 125 and f'unsupported argument {where}\n' in err and 'WORDS' not in err
+
+
+@pytest.mark.parametrize('sandbox', [False, True])
+def test_nested_shims_each_have_their_own_call(copy, sandbox):
+    # Continue through the real CLI with no eligible server, not the echo used for argument tests.
+    (copy / 'package/bin/offload').write_text(f'''#!{sys.executable}
+import sys
+sys.path.insert(0, {str(HOME)!r})
+import offload.config
+offload.config.servers = lambda: {{}}
+from offload.cli import main
+sys.exit(main())
+''')
+    sp.run(['git', 'init', '-q'], cwd=copy / 'work', check=True)
+    (copy / 'work/a').touch()
+    args = ['agy-run', 'task', copy / 'work'] if sandbox else ['bash', '-c']
+    child = agy(copy, *args, f'cd {copy}/work; python x.py; pytest -q')
+    out, err = child.communicate(timeout=20)
+    assert 'LOCAL x.py' in out and 'no server' in err and child.returncode == 125
+    rows = [json.loads(line) for path in directory().glob('*.jsonl') for line in path.read_text().splitlines()]
+    assert len({r['id'] for r in rows}) == 3
+    assert sorted((r['kind'], r['state']) for r in rows if r['state'] in ('handoff', 'end')) == [
+        ('agy', 'end' if sandbox else 'handoff'), ('shim', 'end'), ('shim', 'handoff')]

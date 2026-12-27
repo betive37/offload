@@ -15,6 +15,7 @@ import time
 from .config import HOME, SSH, env_name, servers
 from .pack import CHUNK, pack, unpack
 from .rules import choose
+from .runlog import WAITS
 
 ANSWER = 30   # seconds a server has for its first answer
 
@@ -57,14 +58,16 @@ class Channel:
         self.child = sp.Popen([*SSH, server['ssh'], command(server, request['env'])], stdin=sp.PIPE, stdout=sp.PIPE,
                               start_new_session=True)
         self.answer, self.why, self.seat, self.buffer = None, 'no answer', None, b''
+        self.cause = None
         self.write(json.dumps({**request, 'server': {k: server[k] for k in ('jobs', 'keep', 'disk')}}).encode())
 
     def write(self, line):
         try:
             self.child.stdin.write(line + b'\n')
             self.child.stdin.flush()
+            return len(line) + 1
         except (BrokenPipeError, ValueError):
-            pass  # the reading side reports a lost connection
+            return 0  # the reading side reports a lost connection
 
     def read(self):
         """One chunk of control lines, until an answer is final."""
@@ -78,6 +81,7 @@ class Channel:
             if line.startswith(b'offload '):
                 message = json.loads(line[8:])
                 self.answer, self.why = message['state'], message.get('why', '')
+                self.cause = message.get('cause')
                 if self.answer == 'seat':
                     self.seat = message
         return self.answer not in FINAL
@@ -100,7 +104,8 @@ class Channel:
 class Beat:
     """Tells every open channel that the sender is alive."""
 
-    def __init__(self):
+    def __init__(self, log):
+        self.log = log
         self.channels, self.done, self.lock = [], threading.Event(), threading.Lock()
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -112,7 +117,7 @@ class Beat:
 
     def send(self, channel, message):
         with self.lock:
-            channel.write(json.dumps(message).encode())
+            self.log.sent += channel.write(json.dumps(message).encode())
 
     def files(self, channel, top, choose):
         """Copy into the job what `choose` says now, not what was there before the wait for a seat. Returns when it is all there."""
@@ -124,7 +129,7 @@ class Beat:
                 for at in range(0, len(data), CHUNK):
                     part = data[at:at + CHUNK]
                     with beat.lock:
-                        channel.child.stdin.write(b'%d\n' % len(part) + part)
+                        beat.log.sent += channel.child.stdin.write(b'%d\n' % len(part) + part)
                 return len(data)
         channel.answer = None
         try:
@@ -200,6 +205,7 @@ def find_seat(names, table, request, beat, tell=True):
                 if verdict != 'wait':
                     chosen = channels[verdict]
                     return chosen
+                beat.log.waits(frozenset(c.cause for c in channels if c.answer == 'wait' and c.cause in WAITS))
                 waits = [f'{c.name}: {c.why}' for c in channels if c.answer == 'wait']
                 if waits and waits != told and tell:
                     told = waits
@@ -214,6 +220,7 @@ def find_seat(names, table, request, beat, tell=True):
                             ready.unregister(channel.child.stdout)
                             channel.child.kill()   # or it could still take a seat there
     finally:
+        beat.log.waits(frozenset())
         with beat.lock:
             beat.channels = [chosen] if chosen else []
         for channel in channels:
@@ -260,16 +267,21 @@ def interrupt(sig, _):
     raise SystemExit(128 + sig)
 
 
-def send(job, arch=None, server=None, tell=True):
+def send(job, log, arch=None, server=None, tell=True):
     """Run the job and return the command's own exit code. Unavailable means that nothing was started."""
+    log.another()
+    log.remote = True
     table, env, mark = servers(), env_name(), secrets.token_hex(16)
     names = eligible(table, job.kind, arch, server)
     signals = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-    beat, channel = Beat(), None
+    beat, channel = Beat(log), None
     request = dict(do='job', kind=job.kind, mem=job.mem, size=-(-job.size >> 20), env=env, omp=job.omp, mark=mark, what=job.what,
                    files=bool(job.tree))
     try:
-        channel = find_seat(names, table, request, beat, tell)
+        with log.timing('wait'):
+            channel = find_seat(names, table, request, beat, tell)
+        log.target = 'chopin16' if channel.name == 'chopin16' else 'other'
+        log.record('progress')
         seat, target = channel.seat, table[channel.name]
         if tell:
             note(f"{channel.name}:{seat['dir']} {job.what}")
@@ -278,12 +290,17 @@ def send(job, arch=None, server=None, tell=True):
             if request['size'] >= 200:
                 note(f"copying {request['size']} MB; if that is a build folder, ignore it in Git")
             if job.tree:
-                beat.files(channel, *job.tree)
+                with log.timing('send'):
+                    beat.files(channel, *job.tree)
             if job.before:
-                job.before(channel, target, go)
+                with log.timing('prepare'):
+                    job.before(channel, target, go)
         except (OSError, ValueError, sp.SubprocessError) as error:
             raise Unavailable(f'{channel.name}: {error}') from error
-        beat.send(channel, go)
+        log.inflight = True
+        with log.timing('send'):
+            beat.send(channel, go)
+        log.record('progress')
         output = Output(job.sink or sys.stdout.buffer, f'\0offload:{mark}:'.encode())
         output.feed(channel.buffer)
         while data := channel.child.stdout.read1(65536):
@@ -293,12 +310,14 @@ def send(job, arch=None, server=None, tell=True):
             output.put(output.buffer)
             raise Lost(f'the connection to {channel.name} was lost; the result is unknown')
         end = json.loads(output.end)
+        log.received(end)
         why = [end['why']] if 'why' in end else []
         if job.fetch:
             left = []
             try:
                 job.into.mkdir(parents=True, exist_ok=True)
-                left = unpack(Coming(output.buffer, channel.child.stdout), job.into)
+                with log.timing('fetch'):
+                    left = unpack(Coming(output.buffer, channel.child.stdout), job.into)
             except (OSError, EOFError, tarfile.TarError) as error:
                 why.append(f'bringing results back failed: {error}')
             why += [f'not brought back: {name}: {reason}' for name, reason in left[:20]] + ['...'] * (len(left) > 20)

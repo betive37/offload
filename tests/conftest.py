@@ -97,6 +97,12 @@ class World:
         return path
 
 
+@pytest.fixture(autouse=True)
+def isolated_log(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.delenv('OFFLOAD_LOG', raising=False)
+
+
 @pytest.fixture
 def world(tmp_path):
     return World(tmp_path)

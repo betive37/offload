@@ -32,7 +32,12 @@ def test_every_small_server_state():
     seen = set()
     for running, ahead, kind, mem, avail, disk_free in product(states, queues, 'abx', (1, 3, 9), (3, 5, 8, 12), (10, 11)):
         req = {'kind': kind, 'mem': mem, 'size': 1}
-        got, why = admit(server, req, disk_free, 10, avail, running, ahead)
+        got, why, cause = admit(server, req, disk_free, 10, avail, running, ahead)
+        if got == 'wait':
+            full = {k for k in CAPS if sum(j == k for j, _ in running) >= CAPS[k]}
+            assert cause == ('seat' if kind in full else 'earlier' if set(ahead) - full else 'memory')
+        else:
+            assert cause is None
         assert got == table_a(req, disk_free, 10, avail, running, ahead), (running, ahead, req, avail, disk_free)
         assert bool(why) == (got != 'seat')
         seen.add((got, why.partition(':')[0].split("'")[0]))

@@ -11,12 +11,14 @@ import time
 from . import tree
 from .config import MEMORY, servers
 from .job import Job, Lost, Unavailable, note, send
+from .runlog import RunLog
 
 USAGE = """\
 offload run [options] -- <command>   run a command on a server, in a copy of this Git working tree
 offload omp -- <omp arguments>       run a one-shot `omp -p` on a server when it can, else here
 offload agy <command>                run agy so that its builds and tests go to a server
 offload servers                      what each server is doing
+offload summary [--days N]           calls and timings over the last N UTC days (default 7)
 offload prepare <server>             install and check the pinned tools there
 offload gateway start|stop           lets model runs on servers use the logins of this machine
 
@@ -38,7 +40,7 @@ def result_path(text):
     return str(path)
 
 
-def run(args):
+def run(args, log):
     options = argparse.ArgumentParser(prog='offload run', usage='offload run [options] -- <command>')
     options.add_argument('--get', action='append', default=[], metavar='PATH', type=result_path, help='bring this file or folder back, into a new folder below offload-results/ (repeatable)')
     options.add_argument('--mem', type=gigabytes, metavar='GB', help='memory to reserve (default 4)')
@@ -82,7 +84,7 @@ def run(args):
         job.fetch, job.into = ns.get, Path(tempfile.mkdtemp(dir=results, prefix=time.strftime('%m%d-%H%M%S-')))
         job.into.chmod(0o755)
         try:
-            return ended(send(job, ns.arch, ns.server), job, cwd)
+            return ended(send(job, log, ns.arch, ns.server), job, cwd)
         finally:
             if any(job.into.iterdir()):
                 note(f'results: {job.into.relative_to(cwd)}/')
@@ -90,7 +92,7 @@ def run(args):
                 job.into.rmdir()
     if 'build' in argv:
         note('build outputs are not copied back; name them with --get')
-    return ended(send(job, ns.arch, ns.server), job, cwd)
+    return ended(send(job, log, ns.arch, ns.server), job, cwd)
 
 
 def ended(code, job, cwd):
@@ -101,15 +103,35 @@ def ended(code, job, cwd):
 
 def main():
     name, args = sys.argv[1:2], sys.argv[2:]
+    if name not in (['run'], ['omp'], ['agy']):
+        return dispatch(name, args, None)
+    shim = name == ['run'] and os.environ.pop('_OFFLOAD_SHIM', '') == '1'
+    log = RunLog('shim' if shim else name[0])
+    try:
+        result = dispatch(name, args, log)
+    except SystemExit as stop:
+        log.finish(stop.code)
+        raise
+    except KeyboardInterrupt:
+        log.finish()
+        raise
+    log.finish(result)
+    return result
+
+
+def dispatch(name, args, log):
     try:
         if name == ['run']:
-            return run(args)
+            return run(args, log)
         if name == ['omp'] and args[:1] == ['--']:
             from .omp import main as omp
-            return omp(args[1:])
+            return omp(args[1:], log)
         if name == ['agy'] and args:
             from .agy import main as agy
-            return agy(args)
+            return agy(args, log)
+        if name == ['summary']:
+            from .summary import main as summary
+            return summary(args)
         if name == ['servers'] and not args:
             from .prepare import status
             return status()
