@@ -247,3 +247,12 @@ def test_what_a_call_leaves_is_there_for_the_next(tmp_path, first):
     helper.call('bash', command=first)
     assert helper.text('bash', command='echo "$var"') == 'second'
     helper.close()
+
+
+def test_a_command_may_open_its_output_again(helper):
+    """As a pipe, not as a file that is emptied by it. What it prints is all there, whoever still holds the pipe."""
+    for write in ('| tee /dev/stderr | cat', '> /dev/stdout', '>> /dev/stderr'):
+        assert helper.text('bash', command=f'echo before; echo text {write}; echo after').replace('text\ntext', 'text') == 'before\ntext\nafter'
+    for _ in range(20):
+        assert helper.text('bash', command='seq 2000; setsid sleep 1000 & seq 1000 >/dev/stderr; seq 3000 4000; setsid sleep 1000 &').endswith('3999\n4000')
+    assert helper.text('bash', command='setsid yes >/dev/null & echo $!; setsid yes & sleep .1; echo end >/dev/stderr').count('\n') > 100

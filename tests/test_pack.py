@@ -88,7 +88,7 @@ def test_each_thing_comes_once_and_what_was_named_wins(tmp_path):
     (there / 'out/1').mkdir(parents=True)
     (there / 'out/1/f').write_text('text')
     (there / 'out/latest').symlink_to('1')
-    for number, names in enumerate(names for size in range(1, 5) for names in permutations(['.', 'out', 'out/latest', 'out/1/f', 'out/'], size)):
+    for number, names in enumerate(names for size in range(1, 5) for names in permutations(['.', 'out', 'out/latest', 'out/1/f', 'out/latest/f', 'out/'], size)):
         listed = [name for name, _ in results(there, names, [])]
         assert len(listed) == len(set(listed)), names
         stream = io.BytesIO()
@@ -97,7 +97,7 @@ def test_each_thing_comes_once_and_what_was_named_wins(tmp_path):
         assert unpack(stream, tmp_path / str(number)) == []
         got = shape(tmp_path / str(number) / 'out')
         whole = {'.', 'out', 'out/'} & set(names)
-        assert got.get('latest') == ({'f': ('text', False)} if 'out/latest' in names else 'link to 1' if whole else None), names
+        assert got.get('latest') == ({'f': ('text', False)} if {'out/latest', 'out/latest/f'} & set(names) else 'link to 1' if whole else None), names
         assert ('1' in got) == bool(whole or 'out/1/f' in names), names
 
 

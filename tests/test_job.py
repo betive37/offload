@@ -262,14 +262,43 @@ def test_what_git_would_let_through_but_does_not_go(world):
     world.git('add', '-f', '.env', 'sub/.env.production', 'abs')
     code, out, err = world.run('run', '--', 'bash', '-c', 'find . ! -type d; : WORDS')
     assert code == 0 and set(out.decode().split()) == {'./.gitignore', './my.env', './.env.example', './sub/.env.test.example', './sub/new.txt', './sub/up', './gone'}
-    assert err.splitlines()[0] == '[offload] not sent: .env, .envrc, .envs/a, abs, sub/.env.production, sub/out' and 'WORDS' not in err
+    assert '[offload] not sent: .env, .envrc, .envs/a, sub/.env.production, abs, sub/out\n' in err and 'WORDS' not in err
+
+
+def test_what_goes_is_what_is_there_after_the_wait(world):
+    """While a job queues files come and go, and a link that stayed inside may lead out."""
+    root = world.server('one', {'run': 1})
+    (world.tree / 'latest').symlink_to('sub')
+    (world.tree / 'old').touch()
+    first, pipe, job = started(world)
+    waiting = world.start('run', '--', 'sh', '-c', 'ls')
+    assert b'waiting' in waiting.stderr.readline()
+    (world.tree / 'latest').unlink()
+    (world.tree / 'latest').symlink_to('../../outside')
+    (world.tree / 'old').unlink()
+    (world.tree / 'new').touch()
+    os.kill(supervisor(root, job), signal.SIGTERM)
+    first.communicate(timeout=20)
+    out, err = waiting.communicate(timeout=30)
+    assert (waiting.returncode, out) == (0, b'new\nsub\n') and b'not sent: latest' in err
+
+
+@pytest.mark.parametrize('argv, kind, install', [
+    (['cargo', 'test'], 'cargo', None), (['env', 'A=1', 'B=x y', 'cargo', 'test'], 'cargo', None), (['env', 'A=1', 'npm', 'test'], 'run', 'npm'),
+    (['env', 'A=1', 'npm', 'ci'], 'run', None), (['bun', 'test'], 'run', 'bun'), (['env', '-i', 'cargo', 'test'], 'run', None), (['env'], 'run', None), (['env', 'A=1'], 'run', None)])
+def test_what_a_command_needs_does_not_depend_on_env(argv, kind, install, world, monkeypatch):
+    import offload.cli as cli
+    sent = []
+    monkeypatch.setattr(cli, 'send', lambda job, *_: sent.append(job) or 0)
+    monkeypatch.chdir(world.tree)
+    assert cli.run(['--', *argv]) == 0 and [(job.kind, job.install, job.argv) for job in sent] == [(kind, install, argv)]
 
 
 def test_a_sender_killed_while_copying_leaves_nothing(world):
     root = world.server('one', {'run': 1})
     fifo = world.fifo('fifo')
     code = f"""import offload.job as j; real = j.pack
-def pack(out, *args): out.write(b'x' * 10); out.flush = None; open({str(fifo)!r}, 'w').write('half'); import time; time.sleep(1000)
+def pack(out, *args, **more): out.write(b'x' * 10); out.flush = None; open({str(fifo)!r}, 'w').write('half'); import time; time.sleep(1000)
 j.pack = pack; from offload.cli import main; sys.exit(main())"""
     child = world.start('run', '--', 'true', code=code)
     assert open(fifo).read(4) == 'half' and list((root / 'j').iterdir())
@@ -346,3 +375,24 @@ def test_shared_memory_counts_once(world):
     assert 40 <= held < 120
     child.terminate()
     child.communicate()
+
+
+def test_a_server_that_answers_too_late_takes_no_seat(world):
+    """Its connection ends when the time is up, not when another server has a seat."""
+    world.server('full', {'run': 1})
+    first, pipe, job = started(world)
+    gate = world.server('late', {'run': 1}).parent / 'gate'
+    os.mkfifo(gate)
+    waiting = world.start('run', '--', 'true', code='import offload.job; offload.job.ANSWER = 1; from offload.cli import main; sys.exit(main())')
+
+    def read_by_nobody():
+        try:
+            os.close(os.open(gate, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            return True
+    until(lambda: not read_by_nobody())
+    until(read_by_nobody)
+    assert waiting.poll() is None
+    for child in (waiting, first):
+        child.terminate()
+        child.communicate(timeout=20)

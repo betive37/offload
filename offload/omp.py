@@ -95,7 +95,7 @@ def add(options, text):
 def plan(argv, stdin):
     """(job, where its tools work or None), or Stay."""
     options, messages = parse(argv)
-    job = Job('omp', MEMORY['omp'], f"omp {options['--model']}", [], 'out')
+    job = Job('omp', MEMORY['omp'], 'omp', [], 'out')
     job.omp, job.limit, job.stdin = local_version(), 24 * 3600, stdin
     cwd = os.path.abspath(options.pop('--cwd', '.'))
     if not options.get('--tools'):
@@ -198,6 +198,13 @@ def install(version):
         return [name for name, server in servers().items() if 'omp' in server['jobs'] and prepare_omp(name, version) == 0]
 
 
+def compaction():
+    """The one setting here that changes what a run does: when a long one is summed up."""
+    config = Path(os.environ.get('PI_CODING_AGENT_DIR', ''), 'config.yml')
+    found = config.is_file() and re.search(r'^compaction:\n(?:[ #].*\n)*', config.read_text(), re.M)
+    return found[0] if found else ''
+
+
 def main(argv):
     stdin = b'' if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read()
     tunnel = tools = None
@@ -212,6 +219,8 @@ def main(argv):
             go['argv'] = [a.replace(JOB, channel.seat['dir']).replace(ROOT, root) for a in go['argv']]
             go['stdin'] = login.encode(job.stdin)
             go['files'] = {'home/.omp/agent/models.yml': login.models(PROVIDERS, tunnel.there[login.GATEWAY])}
+            if text := compaction():
+                go['files']['home/.omp/agent/config.yml'] = text
             go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives'}
             if tools:
                 threading.Thread(target=tools.watch, args=(channel,), daemon=True).start()

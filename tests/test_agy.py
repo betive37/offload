@@ -78,3 +78,24 @@ def test_the_folder_of_a_killed_run_is_removed_and_a_live_one_kept(copy):
     assert list(share.iterdir()) == []
     (share.parent / 'offload-agy-backup').mkdir()   # somebody else's
     assert agy(copy, 'agy-run', 'task', copy / 'work', 'true').wait(30) == 0 and (share.parent / 'offload-agy-backup').exists()
+
+
+def test_a_killed_run_ends_what_it_sent(copy):
+    offload = copy / 'package/bin/offload'
+    offload.write_text(f'#!/bin/bash\ntrap "echo ended >{copy}/said; exit" TERM\nsleep 1000 & echo $! >{copy}/begun\nwait\n')
+    os.mkfifo(copy / 'begun')
+    os.mkfifo(copy / 'said')
+    killed = agy(copy, 'agy-run', 'task', copy / 'work', 'pytest -q', start_new_session=True)
+    sleeper = int((copy / 'begun').open().readline())
+    killed.kill()
+    assert (copy / 'said').open().read() == 'ended\n'
+    os.kill(sleeper, signal.SIGKILL)
+    os.killpg(killed.pid, signal.SIGKILL)
+    killed.wait()
+
+
+@pytest.mark.parametrize('line', ['pytest --foo=WORDS', 'pytest -k "WORDS;"', 'cargo test /WORDS', 'cargo test --config WORDS="x"'])
+def test_a_refusal_names_no_value(copy, line):
+    child = agy(copy, 'bash', '-c', line)
+    err = child.communicate()[1]
+    assert child.returncode == 125 and 'unsupported argument' in err and 'WORDS' not in err

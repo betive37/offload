@@ -403,6 +403,8 @@ def run(command, cwd, env, lease, stdin=None, stdout=None, place=None):
             finally:
                 signal.set_wakeup_fd(old_fd)
                 signal.signal(signal.SIGCHLD, handler)
+        if place:
+            fits(place)   # what it wrote last
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:
         # A second interrupt must not cut the TERM -> KILL -> reap sequence short.
@@ -438,7 +440,7 @@ def execute(job, place, req, go, lease):
     argv = go['argv']
     if go.get('install') and (cwd / 'package.json').is_file():
         package = json.loads((cwd / 'package.json').read_text())
-        if argv[0] == 'npm':
+        if go['install'] == 'npm':
             locked = any((cwd / name).is_file() for name in ('package-lock.json', 'npm-shrinkwrap.json'))
             install = ['npm', 'ci' if locked else 'install', '--no-audit', '--no-fund']
         else:

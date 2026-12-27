@@ -67,7 +67,8 @@ def serve(conn, launcher, stop):
                 raise ValueError('invalid request')
             args = validate(json.loads(data))
             root, cwd = workspace(conn, launcher)
-            child = subprocess.Popen([newest() / 'bin/offload', 'run', '--', *args], cwd=cwd,
+            # TERM when this thread ends, also with a killed process: then nobody waits for the result.
+            child = subprocess.Popen(['setpriv', '--pdeathsig', 'TERM', newest() / 'bin/offload', 'run', '--', *args], cwd=cwd,
                                      env=dict(os.environ, OFFLOAD_WORKSPACE=str(root)),
                                      stdin=subprocess.DEVNULL, stdout=fds[0], stderr=fds[1])
             try:

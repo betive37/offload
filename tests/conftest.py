@@ -21,6 +21,7 @@ done
 [ "$1" != down ] || exit 255
 cd "$(dirname "$0")/$1" || exit 255
 shift
+[ ! -p gate ] || read -r _ <gate
 exec sh -c "$*"
 '''
 

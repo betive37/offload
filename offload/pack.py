@@ -4,6 +4,7 @@ import gzip
 import io
 import json
 import os
+from pathlib import PurePath
 import tarfile
 
 CHUNK = 1 << 20
@@ -14,7 +15,11 @@ def results(top, names, left):
     """(name, path) of these files and of all that is in those that are folders, each once. A link among the names stands
     for what it leads to; those found in a folder stay links."""
     seen = set()
-    for name in sorted(map(os.path.normpath, names), key=lambda name: name.count('/') if name != '.' else -1, reverse=True):   # what was named goes before its folder
+    names = {os.path.normpath(name) for name in names}
+    # A named file below a link that is in a named folder: that link has to be a folder there, so it counts as named.
+    names |= {str(above) for name in names for above in PurePath(name).parents
+              if os.path.islink(os.path.join(top, above)) and any(above.is_relative_to(other) for other in names)}
+    for name in sorted(names, key=lambda name: name.count('/') if name != '.' else -1, reverse=True):   # what was named goes before its folder
         path = os.path.realpath(os.path.join(top, name))
         here = lambda p: os.path.normpath(os.path.join(name, os.path.relpath(p, path)))
         new = lambda folder, entries: [e for e in entries if here(os.path.join(folder, e)) not in seen]
@@ -29,8 +34,9 @@ def results(top, names, left):
                 yield here(entry), entry
 
 
-def pack(out, files, left=None):
-    """Write these (name, path) to `out`, a folder without what is in it; return [(name, why)] of what could not be."""
+def pack(out, files, left=None, kept=None):
+    """Write these (name, path) to `out`, a folder without what is in it; return [(name, why)] of what could not be.
+    With a list as `kept`, links that lead out of where they are sent do not go but are added to it."""
     left = [] if left is None else left
     with gzip.GzipFile(fileobj=out, mode='wb', compresslevel=1, mtime=0) as packed, \
             tarfile.open(fileobj=packed, mode='w|', bufsize=CHUNK, format=tarfile.GNU_FORMAT, copybufsize=CHUNK) as tar:
@@ -41,6 +47,9 @@ def pack(out, files, left=None):
                 tar.inodes.clear()   # a second name of the same file is sent as a file of its own
                 if info is None or not (info.isreg() or info.isdir() or info.issym()):
                     left.append((name, 'it is not a file'))
+                    continue
+                if kept is not None and info.issym() and os.path.normpath(os.path.join(os.path.dirname(name), info.linkname)).startswith(('/', '..')):
+                    kept.append(name)
                     continue
                 if info.isreg():
                     file = open(path, 'rb')

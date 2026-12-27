@@ -45,12 +45,9 @@ def size(root, files):
 
 
 def chosen(root):
-    """(what is sent, what Git would let through but is not): settings files by their name, and links that lead out."""
+    """(what is sent, what Git would let through but is not): settings files, by their name."""
     sent, kept = [], []
-    for entry in manifest(root):
-        name = os.fsdecode(entry)
+    for name in map(os.fsdecode, manifest(root)):
         settings = any(part.startswith('.env') for part in name.split('/')) and not name.endswith('.example')
-        path = os.path.join(root, name)
-        out = os.path.islink(path) and os.path.normpath(os.path.join(os.path.dirname(name) or '.', os.readlink(path))).startswith(('/', '..'))
-        (kept if settings or out else sent).append(name)
+        (kept if settings else sent).append(name)
     return sent, kept

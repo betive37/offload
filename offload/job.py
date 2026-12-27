@@ -114,9 +114,10 @@ class Beat:
         with self.lock:
             channel.write(json.dumps(message).encode())
 
-    def files(self, channel, top, names):
-        """Copy these files into the job; returns when they are all there."""
+    def files(self, channel, top, choose):
+        """Copy into the job what `choose` says now, not what was there before the wait for a seat. Returns when it is all there."""
         beat = self
+        names, kept = choose(top)
 
         class Frames:
             def write(self, data):
@@ -127,7 +128,9 @@ class Beat:
                 return len(data)
         channel.answer = None
         try:
-            left = pack(Frames(), [(name, os.path.join(top, name)) for name in names])
+            left = pack(Frames(), [(name, os.path.join(top, name)) for name in names], kept=kept)
+            if kept:
+                note('not sent:', ', '.join(kept[:10]) + ', ...' * (len(kept) > 10))
             if left:   # a test that is missing there would not fail
                 raise ValueError('nothing was run, because these could not be copied: ' + '; '.join(f'{name}: {why}' for name, why in left[:20]))
             self.send(channel, 0)
@@ -198,6 +201,7 @@ def find_seat(names, table, request, beat, tell=True):
                         if channel.answer is None:
                             channel.answer, channel.why = 'dead', f'no answer in {ANSWER} seconds'
                             ready.unregister(channel.child.stdout)
+                            channel.child.kill()   # or it could still take a seat there
     finally:
         with beat.lock:
             beat.channels = [chosen] if chosen else []
@@ -222,11 +226,12 @@ class Job:
 
     def __init__(self, kind, mem, what, argv, cwd):
         self.kind, self.mem, self.what, self.argv, self.cwd = kind, mem, what, argv, cwd   # what: shown in `offload servers`
-        self.tree = None      # (local folder, [names below it]) to copy to src/
+        self.tree = None      # (local folder, function that returns [names below it to copy to src/], [names that stay])
         self.fetch = []       # names below cwd to bring back
         self.into = None      # local folder for them, where nothing has their names yet
         self.sink = None      # io.BytesIO: where output goes instead of our stdout
-        self.limit, self.keep, self.install = 3600, False, False
+        self.limit, self.keep = 3600, False
+        self.install = None   # 'npm' or 'bun': install its packages first
         self.omp = None       # the omp version it needs
         self.before = None    # called with (channel, server, go) between the copy and the start; may complete `go`
         self.size = 0         # bytes to copy

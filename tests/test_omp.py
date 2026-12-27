@@ -119,9 +119,18 @@ def test_the_files_of_a_run_are_in_memory_only_and_private(home):
 
 def test_a_run_that_fills_the_memory_ends_and_starts_again_here(home):
     before = in_memory()
-    home.does('head -c 201M /dev/zero >"$HOME/big"; sleep 1000')
-    code, out, err = omp(home, *TALK, 'x')
-    assert (code, out) == (9, 'HERE 1 \n') and 'more than 200 MB of memory' in err and in_memory() == before
+    for then in ('sleep 1000', 'exit 0'):
+        home.does(f'head -c 201M /dev/zero >"$HOME/big"; {then}')
+        code, out, err = omp(home, *TALK, 'x')
+        assert (code, out) == (9, 'HERE 1 \n') and 'more than 200 MB of memory' in err and in_memory() == before
+
+
+def test_the_setting_for_long_runs_goes_along(home, monkeypatch):
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(home.folder))
+    (home.folder / 'config.yml').write_text('theme: x\ncompaction:\n  modelThresholds:\n    anthropic/*: f200000\nother:\n  word: WORDS\n')
+    home.does('cat ~/.omp/agent/config.yml')
+    out = omp(home, *TALK, 'x')[1]
+    assert out.endswith('compaction:\n  modelThresholds:\n    anthropic/*: f200000\n') and 'WORDS' not in out
 
 
 def test_what_a_dead_supervisor_left_in_memory_is_removed(home):

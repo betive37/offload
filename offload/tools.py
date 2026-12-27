@@ -6,6 +6,7 @@ closes, the run is over or its owner is gone: everything it started ends, and so
 import base64
 import contextlib
 import ctypes
+import fcntl
 import hmac
 import http.server
 import json
@@ -15,9 +16,11 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import threading
 import time
 import traceback
@@ -53,6 +56,37 @@ class Gone(Exception):
     """Nobody waits for this call any more."""
 
 
+class Printed:
+    """What a command prints until it ends, in a file. The command has a pipe, as in omp: it may open /dev/stdout again,
+    which would empty a file. What it leaves behind can go on printing; that goes nowhere."""
+
+    def __init__(self, out):
+        self.out, self.turn, self.done, self.open = out, threading.Lock(), False, True
+        self.pipe, self.writer = os.pipe()
+        os.set_blocking(self.pipe, False)
+        threading.Thread(target=self.copy, daemon=True).start()
+
+    def copy(self):
+        while self.open:
+            select.select([self.pipe], [], [])
+            with self.turn, contextlib.suppress(BlockingIOError):   # the other one has read it meanwhile
+                data = os.read(self.pipe, 65536)
+                if not self.done:
+                    self.out.write(data)
+                if not data:
+                    self.open = False
+                    os.close(self.pipe)
+
+    def finish(self):
+        """The command has ended: what it printed is written or still in the pipe."""
+        with self.turn:
+            if self.open:
+                waiting = struct.unpack('i', fcntl.ioctl(self.pipe, termios.FIONREAD, bytes(4)))[0]
+                self.out.write(os.read(self.pipe, waiting) if waiting else b'')
+            self.done = True
+            self.out.flush()
+
+
 class Desk:
     def __init__(self, cwd, model, word):
         self.cwd, self.model, self.word = cwd, model, word.encode()
@@ -68,11 +102,15 @@ class Desk:
     def command(self, argv, conn, seconds, **options):
         """(exit code or None when time ran out, its output as a file). Children it leaves behind live on until the end."""
         out = self.file()
-        with self.lock:
-            if self.over:
-                raise Gone
-            child = sp.Popen(argv, cwd=self.cwd, stdin=sp.DEVNULL, stdout=out, stderr=sp.STDOUT, start_new_session=True, **options)
-            self.live.add(child.pid)
+        printed = Printed(out)
+        try:
+            with self.lock:
+                if self.over:
+                    raise Gone
+                child = sp.Popen(argv, cwd=self.cwd, stdin=sp.DEVNULL, stdout=printed.writer, stderr=sp.STDOUT, start_new_session=True, **options)
+                self.live.add(child.pid)
+        finally:
+            os.close(printed.writer)
         end = ctypes.CDLL(None).syscall(434, child.pid, 0)   # pidfd_open, which some builds of Python lack
         try:
             ready = select.select([end, conn], [], [], seconds)[0]
@@ -85,6 +123,7 @@ class Desk:
         finally:
             os.close(end)
             child.wait()
+            printed.finish()
             with self.lock:
                 self.live.discard(child.pid)
 

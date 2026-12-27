@@ -38,6 +38,12 @@ def result_path(text):
     return str(path)
 
 
+def behind_env(argv):
+    """The command itself, in `env NAME=value command`."""
+    at = next((i for i, word in enumerate(argv[1:], 1) if '=' not in word), None)
+    return argv[at:] if argv[0] == 'env' and at else argv
+
+
 def run(args):
     options = argparse.ArgumentParser(prog='offload run', usage='offload run [options] -- <command>')
     options.add_argument('--get', action='append', default=[], metavar='PATH', type=result_path, help='bring this file or folder back, into a new folder below offload-results/ (repeatable)')
@@ -62,17 +68,16 @@ def run(args):
         workspace = Path(os.environ['OFFLOAD_WORKSPACE']).resolve()
         if workspace.is_relative_to(root):
             root = workspace
-    files, kept = tree.chosen(root)
+    files = tree.chosen(root)[0]
     if not files:
         raise ValueError(f'Git knows no files in {root}')
-    if kept:
-        note('not sent:', ', '.join(kept[:10]) + ', ...' * (len(kept) > 10))
-    kind = 'cargo' if argv[0] == 'cargo' else 'run'
-    job = Job(kind, ns.mem or MEMORY[kind], argv[0], argv, str(Path('src') / cwd.relative_to(root)))
-    job.tree = root, files
+    program, *words = behind_env(argv)
+    kind = 'cargo' if program == 'cargo' else 'run'
+    job = Job(kind, ns.mem or MEMORY[kind], program, argv, str(Path('src') / cwd.relative_to(root)))
+    job.tree = root, tree.chosen
     job.size = tree.size(root, files)
     job.limit, job.keep = ns.hours * 3600, ns.keep
-    job.install = argv[0] in ('npm', 'bun') and argv[1:2] not in (['ci'], ['install'], ['i'])
+    job.install = program if program in ('npm', 'bun') and words[:1] not in (['ci'], ['install'], ['i']) else None
     if ns.get:
         # Always a new folder, which Git ignores: what is here already is never touched.
         results = cwd / 'offload-results'

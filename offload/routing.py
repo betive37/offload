@@ -96,7 +96,7 @@ def validate(argv):
                 continue
         elif re.fullmatch(r'[\w./][\w./:+\[\]-]*', arg) and not arg.startswith('/') and '..' not in PurePosixPath(arg).parts:
             continue
-        raise ValueError('unsupported argument: ' + repr(arg))
+        raise ValueError(f"unsupported argument {len(argv) - len([*it]) - 1}: {re.match('-{0,2}[a-z-]*', arg)[0] if arg.startswith('-') else 'a path or name'}")   # no value in a message
     if argv[0] in PYTHON:
         return ['python', *argv[1:]]
     if argv[0] == 'py.test':
