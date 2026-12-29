@@ -12,7 +12,8 @@ import tarfile
 import threading
 import time
 
-from .config import HOME, SSH, env_name, servers
+from .channel import Channel
+from .config import HOME, env_name, servers
 from .pack import CHUNK, pack, unpack
 from .rules import choose
 from .runlog import WAITS
@@ -49,56 +50,9 @@ def command(server, env):
             f"code={shlex.quote(CODE)}; setsid --wait nice -n 15 ionice -c 3 {python} || {{ {python} sweep; exit 1; }}")
 
 
-FINAL = ('seat', 'files', 'reject')
-
-
-class Channel:
-    def __init__(self, name, server, request):
-        self.name, self.server = name, server
-        self.child = sp.Popen([*SSH, server['ssh'], command(server, request['env'])], stdin=sp.PIPE, stdout=sp.PIPE,
-                              start_new_session=True)
-        self.answer, self.why, self.seat, self.buffer = None, 'no answer', None, b''
-        self.cause = None
-        self.write(json.dumps({**request, 'server': {k: server[k] for k in ('jobs', 'keep', 'disk')}}).encode())
-
-    def write(self, line):
-        try:
-            self.child.stdin.write(line + b'\n')
-            self.child.stdin.flush()
-            return len(line) + 1
-        except (BrokenPipeError, ValueError):
-            return 0  # the reading side reports a lost connection
-
-    def read(self):
-        """One chunk of control lines, until an answer is final."""
-        data = os.read(self.child.stdout.fileno(), 65536)
-        if not data:
-            if self.answer not in FINAL:
-                self.answer, self.why = 'dead', f'connection ended (ssh exit {self.child.wait()})'
-            return False
-        *lines, self.buffer = (self.buffer + data).split(b'\n')
-        for line in lines:
-            if line.startswith(b'offload '):
-                message = json.loads(line[8:])
-                self.answer, self.why = message['state'], message.get('why', '')
-                self.cause = message.get('cause')
-                if self.answer == 'seat':
-                    self.seat = message
-        return self.answer not in FINAL
-
-    def close(self):
-        """Give up the lease and wait for the server to confirm that the folder is gone."""
-        try:
-            self.child.stdin.close()
-        except BrokenPipeError:
-            pass
-        self.child.stdout.close()
-        try:
-            self.child.wait(timeout=12)
-        except sp.TimeoutExpired:
-            self.child.terminate()
-            self.child.wait()
-            note(f'{self.name}: cleanup unconfirmed; the next job there finishes it')
+def _close(channel: Channel) -> None:
+    if not channel.close():
+        note(f'{channel.name}: cleanup unconfirmed; the next job there finishes it')
 
 
 class Beat:
@@ -191,7 +145,7 @@ class Output:
 
 def find_seat(names, table, request, beat, tell=True):
     """Ask every eligible server at once; keep the one the rules choose and let the others go."""
-    channels = [Channel(name, table[name], request) for name in names]
+    channels = [Channel(name, table[name], request, command(table[name], request['env'])) for name in names]
     beat.channels = list(channels)
     told, chosen, end = None, None, time.monotonic() + ANSWER
     try:
@@ -225,7 +179,7 @@ def find_seat(names, table, request, beat, tell=True):
             beat.channels = [chosen] if chosen else []
         for channel in channels:
             if channel is not chosen:
-                channel.close()
+                _close(channel)
 
 
 class Coming:
@@ -331,6 +285,6 @@ def send(job, log, arch=None, server=None, tell=True):
             signal.signal(sig, signal.SIG_IGN)
         beat.done.set()
         if channel:
-            channel.close()
+            _close(channel)
         for sig, old in signals.items():
             signal.signal(sig, old)

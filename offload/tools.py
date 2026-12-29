@@ -276,6 +276,7 @@ def serve(desk):
 
 
 def main():
+    os.environ['_OFFLOAD_HELPER'] = '1'  # no SSH master we would reap may serve another job
     desk = Desk(**json.loads(sys.stdin.buffer.readline()))
     adopt(True)
     wake, woken = socket.socketpair()
