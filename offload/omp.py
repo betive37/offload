@@ -28,6 +28,7 @@ LOCAL = Path.home() / '.local/opt/omp-current/omp'
 WRAPPER = Path.home() / '.local/opt/omp-run/omp'
 HERE = Path(__file__).parent
 PROVIDERS = ('anthropic/', 'openai-codex/')
+FIRST_WORD = 'PI_STREAM_FIRST_EVENT_TIMEOUT_MS'
 READING = {'read', 'grep', 'glob', 'find', 'bash'}
 VALUES = {'--mode', '--model', '--tools', '--thinking', '--system-prompt', '--append-system-prompt', '--session-dir', '--cwd', '--max-time'}
 WITHOUT = {'--no-skills', '--no-context-files', '--no-extensions', '--no-lsp', '--no-rules'}
@@ -235,6 +236,9 @@ def main(argv, log):
                 go['files']['home/.omp/agent/config.yml'] = text
             # PI_AUTO_QA: a tool omp adds, but not to a run with --no-tools, which is what this one was here.
             go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives', 'PI_AUTO_QA': '0'}
+            # A hard question can keep a model silent for longer than omp waits for its first word.
+            if (wait := os.environ.get(FIRST_WORD, '')).isdigit():
+                go['env'][FIRST_WORD] = wait
             if tools:
                 threading.Thread(target=tools.watch, args=(channel,), daemon=True).start()
                 go['files']['remote.ts'] = (HERE / 'remote.ts').read_text()

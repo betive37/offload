@@ -135,6 +135,13 @@ def test_the_setting_for_long_runs_goes_along(home, monkeypatch):
     assert out.endswith('compaction:\n  modelThresholds:\n    anthropic/*: f200000\n') and 'WORDS' not in out
 
 
+@pytest.mark.parametrize(('here', 'there'), [('2700000', '2700000'), ('0', '0'), ('1; id', 'none'), ('', 'none')])
+def test_the_wait_for_a_first_word_goes_along(home, monkeypatch, here, there):
+    monkeypatch.setenv('PI_STREAM_FIRST_EVENT_TIMEOUT_MS', here)
+    home.does('echo wait: ${PI_STREAM_FIRST_EVENT_TIMEOUT_MS-none}')
+    assert f'wait: {there}\n' in omp(home, *TALK, 'x')[1]
+
+
 def test_what_a_dead_supervisor_left_in_memory_is_removed(home):
     before = in_memory()
     left = home.root / 'j' / f'dead{os.getpid():04x}'[-8:]
