@@ -12,25 +12,56 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import subprocess as sp
+import sys
+import time
 
 BROKER, GATEWAY = 18765, 18764
 STATE = Path.home() / '.config/offload'
 UNITS = Path.home() / '.config/systemd/user'
 OMP = Path.home() / '.local/opt/omp-current/omp'
 
-UNIT = '''[Unit]
-Description={about}
-{after}
+ENV = 'PI_CONFIG_DIR=.omp19 PI_CODING_AGENT_DIR=%h/.omp19/agent PI_NATIVES_DIR=%h/.omp19/natives'
+BROKER_UNIT = f'''[Unit]
+Description=Logins for offloaded model runs (loopback only)
+
 [Service]
-Environment=PI_CONFIG_DIR=.omp19 PI_CODING_AGENT_DIR=%h/.omp19/agent PI_NATIVES_DIR=%h/.omp19/natives {env}
-ExecStart=%h/.local/opt/omp-current/omp {command}
+Environment={ENV}
+ExecStart=%h/.local/opt/omp-current/omp auth-broker serve --bind=127.0.0.1:{BROKER}
 Restart=on-failure
 RestartSec=5
 # omp waits up to 125 s for a token refresh in flight; killing it earlier would lose the login
 TimeoutStopSec=140
 SuccessExitStatus=143
 MemoryHigh=1G
+
+[Install]
+WantedBy=default.target
+'''
+
+GATEWAY_UNIT = f'''[Unit]
+Description=Model requests of offloaded runs (loopback only)
+Requires=offload-broker.service
+After=offload-broker.service
+StartLimitIntervalSec=30min
+StartLimitBurst=3
+OnFailure=dori-sched-fail@%n.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment={ENV} OMP_AUTH_BROKER_URL=http://127.0.0.1:{BROKER}
+Environment=PI_STREAM_IDLE_TIMEOUT_MS=1800000 PI_STREAM_FIRST_EVENT_TIMEOUT_MS=2700000
+Environment=PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS=1800000 PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS=2700000
+ExecStart=/usr/bin/python3 -I %h/.local/opt/offload/current/offload/login.py
+Restart=always
+RestartMode=direct
+RestartSec=5
+TimeoutStartSec=90
+TimeoutStopSec=10
+MemoryHigh=4G
+MemoryMax=6G
 
 [Install]
 WantedBy=default.target
@@ -72,14 +103,57 @@ def start(providers):
         private(STATE / 'pass', secrets.token_urlsafe(32))
     digest = hashlib.sha256(token().encode()).hexdigest()
     private(STATE / 'clients.json', json.dumps({'servers': {'tokenSha256': digest, 'models': [p + '*' for p in providers]}}))
-    (UNITS / 'offload-broker.service').write_text(UNIT.format(
-        about='Logins for offloaded model runs (loopback only)', after='', env='', command=f'auth-broker serve --bind=127.0.0.1:{BROKER}'))
-    (UNITS / 'offload-gateway.service').write_text(UNIT.format(
-        about='Model requests of offloaded runs (loopback only)', after='Requires=offload-broker.service\nAfter=offload-broker.service\n',
-        env=f'OMP_AUTH_BROKER_URL=http://127.0.0.1:{BROKER}', command=f'auth-gateway serve --bind=127.0.0.1:{GATEWAY} --clients={STATE}/clients.json'))
+    (UNITS / 'offload-broker.service').write_text(BROKER_UNIT)
+    (UNITS / 'offload-gateway.service').write_text(GATEWAY_UNIT)
     sp.run(['systemctl', '--user', 'daemon-reload'], check=True)
     return sp.run(['systemctl', '--user', 'enable', '--now', 'offload-broker', 'offload-gateway']).returncode
 
 
 def stop():
     return sp.run(['systemctl', '--user', 'disable', '--now', 'offload-gateway', 'offload-broker']).returncode
+
+
+def _healthy() -> bool:
+    # A total deadline, not an inactivity timeout. Never follow redirects or use a proxy.
+    probe = sp.run(['/usr/bin/curl', '-q', '-fs', '--noproxy', '*', '--max-time', '5', '--max-filesize', '1024',
+                    '--write-out', '%{http_code}',
+                    f'http://127.0.0.1:{GATEWAY}/healthz'], stdout=sp.PIPE)
+    if probe.returncode or not probe.stdout.endswith(b'200'):
+        return False
+    try:
+        reply = json.loads(probe.stdout[:-3])
+    except ValueError:
+        return False
+    return isinstance(reply, dict) and reply.get('ok') is True
+
+
+def _gateway() -> str:
+    # Only systemd restarts us. Leaving this unit also stops its omp, never the broker.
+    extension = Path(__file__).resolve().with_name('gateway.ts')
+    read, write = os.pipe()
+    child = sp.Popen([OMP, 'auth-gateway', 'serve', f'--bind=127.0.0.1:{GATEWAY}',
+                      f'--clients={STATE}/clients.json', '--extension', extension],
+                     stdin=sp.PIPE, pass_fds=(write,), env=os.environ | {'OFFLOAD_READY_FD': str(write)})
+    os.close(write)
+    while not _healthy():
+        if child.poll() is not None:
+            return 'gateway exited during startup'
+        time.sleep(1)
+    # The registry is final only once the listener is up. Missing extensions are not fatal to omp.
+    child.stdin.close()  # EOF releases the extension's registration check.
+    with os.fdopen(read, 'rb') as registration:
+        if not select.select([registration], [], [], 5)[0] or registration.read(1) != b'1':
+            return 'offload gateway extension missing or not registered'
+    sp.run(['/usr/bin/systemd-notify', '--ready'], check=True)
+    failures = 0
+    while True:
+        try:
+            return f'gateway exited with status {child.wait(timeout=10)}'
+        except sp.TimeoutExpired:
+            failures = 0 if _healthy() else failures + 1
+            if failures == 3:
+                return 'offload gateway failed three consecutive health checks'
+
+
+if __name__ == '__main__':
+    sys.exit(_gateway())

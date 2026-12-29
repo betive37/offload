@@ -235,7 +235,8 @@ def main(argv, log):
             if text := compaction():
                 go['files']['home/.omp/agent/config.yml'] = text
             # PI_AUTO_QA: a tool omp adds, but not to a run with --no-tools, which is what this one was here.
-            go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives', 'PI_AUTO_QA': '0'}
+            go['env'] = {'PI_NATIVES_DIR': f'{root}/omp/{job.omp}/natives', 'PI_AUTO_QA': '0',
+                         'PI_STREAM_IDLE_TIMEOUT_MS': '1800000'}
             # A hard question can keep a model silent for longer than omp waits for its first word.
             if (wait := os.environ.get(FIRST_WORD, '')).isdigit():
                 go['env'][FIRST_WORD] = wait
