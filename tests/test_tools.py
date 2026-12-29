@@ -194,8 +194,11 @@ def test_long_output_is_cut_once_and_says_so(helper, unit, count):
     shown = helper.text('bash', command='cat long')
     path = shown.partition('bytes are in ')[2].partition(' ...]')[0]
     first, last = shown.split('\n\n[... the middle is left out; all ')[0], shown.split(' ...]\n\n')[1]
-    assert len(shown.encode()) < 41000 and open(path).read() == text and text.startswith(first) and text.rstrip('\n').endswith(last)
-    assert f'all {len(text.encode())} bytes' in shown
+    data = text.encode()
+    assert len(shown.encode()) < 41000 and open(path).read() == text
+    assert first == data[:20_000].decode(errors='ignore')
+    assert last == data[-20_000:].decode(errors='ignore').rstrip('\n')
+    assert f'all {len(data)} bytes' in shown
 
 
 def test_output_is_in_no_file_that_has_a_name(helper):

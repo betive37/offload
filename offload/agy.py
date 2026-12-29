@@ -83,7 +83,8 @@ def serve(conn, launcher, stop):
                 while child.poll() is None:
                     if stop.is_set() or select.select([conn], [], [], .2)[0]:
                         return
-                conn.sendall(bytes([child.returncode % 256]))
+                code = child.returncode
+                conn.sendall(bytes([code if code >= 0 else 128 - code]))
             finally:
                 if child.poll() is None:
                     child.terminate()

@@ -204,8 +204,8 @@ def test_no_server_can_take_it(world, settings, why):
 
 def test_files_that_come_back_are_readable_by_others(world, monkeypatch):
     world.server('one', {'run': 1})
-    world.run('run', '--get', 'out', '--', 'bash', '-c', 'mkdir out; echo x >out/page.html')
-    assert [oct(p.stat().st_mode & 0o755) for p in (results(world.tree) / 'out', results(world.tree) / 'out/page.html')] == ['0o755', '0o644']
+    world.run('run', '--get', 'out', '--', 'bash', '-c', 'umask 000; mkdir out; echo x >out/page.html')
+    assert [oct(p.stat().st_mode & 0o777) for p in (results(world.tree) / 'out', results(world.tree) / 'out/page.html')] == ['0o755', '0o644']
 
 
 def test_an_impossible_leftover_holds_nobody_up(world):

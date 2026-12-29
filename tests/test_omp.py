@@ -111,12 +111,17 @@ def in_memory():
 def test_the_files_of_a_run_are_in_memory_only_and_private(home):
     """What its tools show is in its session record. Nothing of the run may lie on the server's disk."""
     before = in_memory()
-    home.does("""call bash '{"command":"echo sh''own"}' >>"$out/s.jsonl"; pwd; stat -c %a ../; echo "$HOME $TMPDIR"; grep -rl shown """ + f'"$out" {home.root}/j {home.root}/queue')
+    # Search the whole server login folder, including this script, without matching the script itself.
+    home.does("""call bash '{"command":"echo sh''own"}' >>"$out/s.jsonl"; pwd; stat -c %a ../; echo "$HOME $TMPDIR"; """
+              + f"""grep -rl 'sh[o]wn' "$out" "{home.root.parent}" """)
     record = home.folder / 'sessions'
-    out = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), 'x')[1].splitlines()
+    code, text, err = omp(home, *REVIEW, '--session-dir', str(record), '--cwd', str(home.repo), 'x')
+    assert (code, err) == (4, '')
+    out = text.splitlines()
     place = next(line for line in out if line.startswith('/dev/shm/offload-')).removesuffix('/out')
     assert out[-3:] == ['700', f'{place}/home {place}/t', f'{place}/out/s.jsonl'] and 'shown' in (record / 's.jsonl').read_text()
     assert in_memory() == before and list((home.root / 'j').iterdir()) == []
+    assert sp.run(['grep', '-rl', 'shown', home.root.parent]).returncode == 1
 
 
 def test_a_run_that_fills_the_memory_ends_and_starts_again_here(home):

@@ -98,6 +98,7 @@ def private(path, text):
 
 
 def start(providers):
+    UNITS.mkdir(parents=True, exist_ok=True)
     STATE.mkdir(mode=0o700, exist_ok=True)
     if not (STATE / 'pass').exists():
         private(STATE / 'pass', secrets.token_urlsafe(32))
